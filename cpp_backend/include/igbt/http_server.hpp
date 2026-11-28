@@ -131,7 +131,13 @@ public:
     static std::filesystem::path detect_default_assets_dir();
 
 private:
+    void wire_camera_callbacks();
     void register_routes();
+    void register_station_routes();
+    void register_mjpeg_routes();
+    void register_model_routes();
+    void register_training_routes();
+    void register_audit_routes();
     void register_static_and_spa_routes();
 
     bool on_training_completed(const json& run_summary);

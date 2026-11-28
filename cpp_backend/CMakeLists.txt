@@ -4,9 +4,10 @@ project(igbt_pokayoke_cpp VERSION 4.0.0 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(MINGW OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    add_compile_options(-Wall -Wextra -Wno-unused-parameter -O3 -Wa,-mbig-obj)
+    add_compile_options(-Wall -Wextra -Wshadow -Wno-unused-parameter -Werror=return-type -O3 -Wa,-mbig-obj)
 endif()
 
 add_compile_definitions(
@@ -31,12 +32,26 @@ set(IGBT_CORE_SOURCES
     src/training_manager.cpp
     src/training/onnx_model_registry.cpp
     src/database.cpp
+    src/db/schema_migrator.cpp
+    src/db/sqlite_wal_manager.cpp
+    src/db/config_optics_repo.cpp
+    src/db/inspection_repo.cpp
+    src/db/runtime_capture_repo.cpp
+    src/db/evidence_model_repo.cpp
     src/db/red_rabbit_audit_repo.cpp
     src/db/mes_outbox_repo.cpp
     src/red_rabbit.cpp
     src/hal/adam_modbus_dio.cpp
     src/mes/mes_sync_worker.cpp
     src/http_server.cpp
+    src/http/middleware.cpp
+    src/http/payload_validators.cpp
+    src/http/mjpeg_broadcaster.cpp
+    src/http/model_lifecycle.cpp
+    src/http/routes_station.cpp
+    src/http/routes_models.cpp
+    src/http/routes_training.cpp
+    src/http/routes_audit.cpp
 )
 
 add_library(igbt_core STATIC ${IGBT_CORE_SOURCES})
@@ -68,3 +83,10 @@ enable_testing()
 add_executable(test_cpp_station tests/test_cpp_station.cpp)
 target_link_libraries(test_cpp_station PRIVATE igbt_core)
 add_test(NAME test_cpp_station COMMAND test_cpp_station)
+
+add_executable(test_golden_replay tests/test_golden_replay.cpp)
+target_link_libraries(test_golden_replay PRIVATE igbt_core)
+target_compile_definitions(test_golden_replay PRIVATE
+    IGBT_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/golden"
+)
+add_test(NAME test_golden_replay COMMAND test_golden_replay)

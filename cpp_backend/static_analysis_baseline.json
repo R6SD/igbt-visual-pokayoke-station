@@ -1,0 +1,87 @@
+{
+    "generated_at_utc":  "2026-11-27T17:27:14Z",
+    "clang_tidy_version":  "LLVM (http://llvm.org/):   LLVM version 21.1.7",
+    "cppcheck_version":  "Cppcheck 2.18.3",
+    "files":  {
+                  "src/database.cpp":  {
+                                           "clang_tidy":  13,
+                                           "cppcheck":  1,
+                                           "total":  14
+                                       },
+                  "src/db/mes_outbox_repo.cpp":  {
+                                                     "clang_tidy":  2,
+                                                     "cppcheck":  0,
+                                                     "total":  2
+                                                 },
+                  "src/db/red_rabbit_audit_repo.cpp":  {
+                                                           "clang_tidy":  1,
+                                                           "cppcheck":  0,
+                                                           "total":  1
+                                                       },
+                  "src/fsm.cpp":  {
+                                      "clang_tidy":  3,
+                                      "cppcheck":  0,
+                                      "total":  3
+                                  },
+                  "src/hal/adam_modbus_dio.cpp":  {
+                                                      "clang_tidy":  1,
+                                                      "cppcheck":  0,
+                                                      "total":  1
+                                                  },
+                  "src/http_server.cpp":  {
+                                              "clang_tidy":  20,
+                                              "cppcheck":  3,
+                                              "total":  23
+                                          },
+                  "src/main.cpp":  {
+                                       "clang_tidy":  1,
+                                       "cppcheck":  0,
+                                       "total":  1
+                                   },
+                  "src/mes/mes_sync_worker.cpp":  {
+                                                      "clang_tidy":  11,
+                                                      "cppcheck":  0,
+                                                      "total":  11
+                                                  },
+                  "src/red_rabbit.cpp":  {
+                                             "clang_tidy":  21,
+                                             "cppcheck":  0,
+                                             "total":  21
+                                         },
+                  "src/training/onnx_model_registry.cpp":  {
+                                                               "clang_tidy":  1,
+                                                               "cppcheck":  0,
+                                                               "total":  1
+                                                           },
+                  "src/training_manager.cpp":  {
+                                                   "clang_tidy":  2,
+                                                   "cppcheck":  0,
+                                                   "total":  2
+                                               },
+                  "src/vision/hand_glove_detector.cpp":  {
+                                                             "clang_tidy":  1,
+                                                             "cppcheck":  0,
+                                                             "total":  1
+                                                         },
+                  "src/vision/label_ood_classifier.cpp":  {
+                                                              "clang_tidy":  9,
+                                                              "cppcheck":  0,
+                                                              "total":  9
+                                                          },
+                  "src/vision/tube_geometry.cpp":  {
+                                                       "clang_tidy":  0,
+                                                       "cppcheck":  0,
+                                                       "total":  0
+                                                   },
+                  "src/vision_engine.cpp":  {
+                                                "clang_tidy":  7,
+                                                "cppcheck":  2,
+                                                "total":  9
+                                            },
+                  "tests/test_cpp_station.cpp":  {
+                                                     "clang_tidy":  4,
+                                                     "cppcheck":  0,
+                                                     "total":  4
+                                                 }
+              }
+}

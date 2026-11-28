@@ -1,0 +1,13 @@
+Checks: >-
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  concurrency-*,
+  modernize-use-nullptr,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-magic-numbers,
+  -bugprone-narrowing-conversions,
+  -bugprone-branch-clone
+WarningsAsErrors: ''
+HeaderFilterRegex: 'cpp_backend[/\\](build[/\\]\.\.[/\\])?(include|src)[/\\].*'
+FormatStyle: none

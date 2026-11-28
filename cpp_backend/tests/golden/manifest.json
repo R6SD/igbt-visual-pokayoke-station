@@ -1,0 +1,167 @@
+{
+  "frame_height": 720,
+  "frame_width": 1280,
+  "scenarios": [
+    {
+      "expected_outcome": "PASS",
+      "expected_reason": "A_CROSSED_OUT",
+      "id": "01_normal_pass_a"
+    },
+    {
+      "expected_outcome": "PASS",
+      "expected_reason": "B_COVERED",
+      "id": "02_normal_pass_b"
+    },
+    {
+      "expected_outcome": "PASS",
+      "expected_reason": "C_REMOVED",
+      "id": "03_normal_pass_c"
+    },
+    {
+      "expected_outcome": "ALARM",
+      "expected_reason": "INITIAL_LABEL_ABSENT",
+      "id": "04_initial_absent_alarm"
+    },
+    {
+      "expected_view_valid": false,
+      "id": "05_strong_glare_invalid",
+      "must_not_pass": true
+    },
+    {
+      "expected_outcome": "ALARM",
+      "expected_reason": "TUBE_SWAP_SUSPECTED",
+      "id": "06_tube_180_flip_alarm"
+    },
+    {
+      "bare_hand_violation": false,
+      "expected_glove_class": "esd_white",
+      "id": "07_esd_white_glove"
+    },
+    {
+      "bare_hand_violation": false,
+      "expected_glove_class": "esd_gray",
+      "id": "08_esd_gray_glove"
+    },
+    {
+      "bare_hand_violation": false,
+      "expected_glove_class": "esd_black",
+      "id": "09_esd_black_textured_glove"
+    },
+    {
+      "expected_outcome": "ALARM",
+      "expected_reason": "BARE_HAND_VIOLATION",
+      "id": "10_bare_hand_flash_alarm"
+    },
+    {
+      "expected_align_status": "TUBE_ALIGN_FAIL",
+      "expected_reason": "TUBE_ALIGN_FAIL",
+      "id": "11_tube_align_fail_block"
+    },
+    {
+      "expected_outcome": "ALARM",
+      "expected_reason": "STATE_OOD_UNKNOWN",
+      "id": "12_ood_unknown_alarm"
+    },
+    {
+      "expected_transitions": [
+        "CHALLENGE_REQUIRED",
+        "IN_PROGRESS",
+        "PROD_READY",
+        "CHALLENGE_HARD_LOCK"
+      ],
+      "id": "13_red_rabbit_state_replay"
+    },
+    {
+      "expected_outcome": "ALARM",
+      "expected_reason": "MES_OFFLINE_LOCK",
+      "id": "14_mes_offline_lock_replay"
+    }
+  ],
+  "schema_version": 1,
+  "slices": [
+    {
+      "description": "Clean ESD workbench background",
+      "filename": "00_bg_clean.png",
+      "kind": "bg_clean",
+      "sha256": "637e535201be6ef5a9c10d8efaebd8d9cc8c6e9df90d857e994c170b232969ed"
+    },
+    {
+      "description": "Yellow tube + white ESD gloves + complete label",
+      "filename": "01_yellow_complete.png",
+      "kind": "yellow_complete",
+      "sha256": "2d14b2a54cab5c5b6e6aaa2ba005d34410c438bee4550803bf7abf296d63aac7"
+    },
+    {
+      "description": "Yellow tube + white glove contacting central label ROI",
+      "filename": "02_yellow_contact.png",
+      "kind": "yellow_contact",
+      "sha256": "3bce2aef7da16eac33d3beb80a86407a37232ab45a3c32d1186636f5912e0a0f"
+    },
+    {
+      "description": "Yellow tube + Class A crossed-out label",
+      "filename": "03_yellow_crossed_out.png",
+      "kind": "yellow_crossed_out",
+      "sha256": "817730e98d1da5532f6644696d29351d9db89ab1bfd38a13690531f670623083"
+    },
+    {
+      "description": "Yellow tube + Class B opaque craft-tape covered label",
+      "filename": "04_yellow_covered.png",
+      "kind": "yellow_covered",
+      "sha256": "8f5c98f4cc6a14b660ddabc378402d667af556ac33f62e2e4c88ca40e02fc66a"
+    },
+    {
+      "description": "Yellow tube + Class C / initial absent label",
+      "filename": "05_yellow_absent.png",
+      "kind": "yellow_absent",
+      "sha256": "5f64b75cc127e488884108e163b53c002a4396c0c8fed27c86ec4dc01ec10a09"
+    },
+    {
+      "description": "Specular glare over label ROI (VIEW_INVALID)",
+      "filename": "06_strong_glare_invalid.png",
+      "kind": "strong_glare",
+      "sha256": "7819978cb95d11f323302cc3141cfeb3bf86efc9c67a28f45f54a94d357b2490"
+    },
+    {
+      "description": "Asymmetric tube bright-left baseline",
+      "filename": "07_asym_left_bright.png",
+      "kind": "asym_left_bright",
+      "sha256": "09ea1d706f562e17853d748df0d8ee9f03d05fb1c2d7c16300fc21353046c994"
+    },
+    {
+      "description": "180-deg horizontally flipped tube (TUBE_SWAP_SUSPECTED)",
+      "filename": "08_asym_right_bright_flip.png",
+      "kind": "asym_right_bright_flip",
+      "sha256": "c74ac59749e21bdb95bff6ad73a868df2924b08bd35f713c95e147955abef4ff"
+    },
+    {
+      "description": "Gray ESD gloves in grip zones",
+      "filename": "09_esd_gray_glove.png",
+      "kind": "esd_gray",
+      "sha256": "9ab361e6bfdb0890918fac0d57517b48a99890029179d06d3794068e6d7c19f6"
+    },
+    {
+      "description": "Carbon-textured black ESD gloves in grip zones",
+      "filename": "10_esd_black_glove.png",
+      "kind": "esd_black",
+      "sha256": "4ddcf47f42dfc8f2e07bf0cbc52e089e1b8524a0679414804c1a7cecf24c2e5f"
+    },
+    {
+      "description": "Bare skin hand touching tube in work zone",
+      "filename": "11_bare_hand_touch.png",
+      "kind": "bare_hand_touch",
+      "sha256": "578c203566b2f45a0e68093fc028f663c5c6cfdafea3a4937c6075177ccfdb19"
+    },
+    {
+      "description": "Midband specular blind triggering TUBE_ALIGN_FAIL",
+      "filename": "12_tube_align_blinded.png",
+      "kind": "tube_align_blinded",
+      "sha256": "1d0cf466091ae9176390255876f22429b6c8d34f4ae9fa3d8c557454e177b618"
+    },
+    {
+      "description": "Anomalous OOD label pattern",
+      "filename": "13_ood_anomalous_tube.png",
+      "kind": "ood_anomalous_tube",
+      "sha256": "74fdfb1a029264580afa5453417da182ef6748092517625e9f733ffcf0de2bf7"
+    }
+  ]
+}
