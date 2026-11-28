@@ -383,10 +383,19 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
                             changed = true;
                         }
                     } else if (fsm_.state() == FSMState::ALARM) {
-                        alarm_latched_ = true;
-                        latched_reason_ = fsm_.result_reason().value_or("LABEL_STILL_COMPLETE_AFTER_RELEASE");
-                        latched_cycle_id_ = fsm_.cycle_id();
-                        changed = true;
+                        if (work_mode_now == "strict") {
+                            alarm_latched_ = true;
+                            latched_reason_ = fsm_.result_reason().value_or("LABEL_STILL_COMPLETE_AFTER_RELEASE");
+                            latched_cycle_id_ = fsm_.cycle_id();
+                            changed = true;
+                        } else {
+                            fsm_ = InspectionFSM(live_fsm_config(label_classifier_.gate_config().alarm_streak_threshold));
+                            active_cycle_tube_center_.reset();
+                            active_cycle_pipe_color_.clear();
+                            active_cycle_end_asymmetry_.reset();
+                            ++cycle_generation_;
+                            changed = true;
+                        }
                     } else if (fsm_.state() != FSMState::WAIT_PART) {
                         fsm_ = InspectionFSM(live_fsm_config(label_classifier_.gate_config().alarm_streak_threshold));
                         active_cycle_tube_center_.reset();
@@ -520,9 +529,11 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
                             fsm_.process(si, fsm_now);
                         }
                         if (fsm_.state() == FSMState::ALARM) {
-                            alarm_latched_ = true;
-                            latched_reason_ = fsm_.result_reason();
-                            latched_cycle_id_ = fsm_.cycle_id();
+                            if (work_mode_now == "strict") {
+                                alarm_latched_ = true;
+                                latched_reason_ = fsm_.result_reason();
+                                latched_cycle_id_ = fsm_.cycle_id();
+                            }
                         } else if (fsm_.state() == FSMState::INSPECTING ||
                                    fsm_.state() == FSMState::PROCESSING ||
                                    fsm_.state() == FSMState::VERIFY_C_ABSENT) {

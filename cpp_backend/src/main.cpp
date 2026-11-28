@@ -168,6 +168,9 @@ int main() {
         if (work_mode != "strict" && work_mode != "debug") {
             work_mode = "strict";
         }
+        const std::string debug_bypass_raw = env_or_default(L"IGBT_DEBUG_BYPASS_RED_RABBIT", "1");
+        const bool debug_bypass_red_rabbit =
+            (debug_bypass_raw != "0" && debug_bypass_raw != "false" && debug_bypass_raw != "FALSE");
 
         const auto data_dir = igbt::StationHttpServer::detect_default_data_dir();
         const auto web_dist_dir = igbt::StationHttpServer::detect_default_web_dist_dir();
@@ -198,6 +201,7 @@ int main() {
         opts.assets_dir = assets_dir;
         opts.enable_live_camera = enable_live_camera;
         opts.initial_work_mode = work_mode;
+        opts.debug_bypass_red_rabbit = debug_bypass_red_rabbit;
 
         igbt::StationHttpServer server(db, camera, training, opts);
 

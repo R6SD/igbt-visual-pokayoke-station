@@ -126,7 +126,7 @@ void StationHttpServer::wire_camera_callbacks() {
                            (mes_worker_ && mes_worker_->is_recall_locked()) ||
                            pipe_mismatch) {
                     sig = InterlockSignal::ALARM_LATCHED;
-                } else if (!red_rabbit_.is_blocking() &&
+                } else if (!is_red_rabbit_effectively_blocking() &&
                            !mes_blocking_before &&
                            outcome == "PASS" &&
                            snap.value("view_valid", false)) {
@@ -232,8 +232,32 @@ json StationHttpServer::build_offline_live_state() const {
     return apply_validity_gate(std::move(state));
 }
 
+bool StationHttpServer::is_red_rabbit_effectively_blocking() const {
+    const RedRabbitState rr_state = red_rabbit_.state();
+    if (rr_state == RedRabbitState::PROD_READY) {
+        return false;
+    }
+    if (rr_state == RedRabbitState::CHALLENGE_HARD_LOCK) {
+        return true;
+    }
+    return !(camera_.get_work_mode() == "debug" && debug_bypass_red_rabbit_.load());
+}
+
+json StationHttpServer::build_effective_red_rabbit_status() {
+    json rr = red_rabbit_.status_json();
+    const bool raw_blocking = rr.value("blocking", true);
+    const bool hard_locked = rr.value("hard_locked", false);
+    const bool bypass_enabled = debug_bypass_red_rabbit_.load();
+    const bool bypassed_in_debug =
+        (camera_.get_work_mode() == "debug") && bypass_enabled && raw_blocking && !hard_locked;
+    rr["debug_bypass_enabled"] = bypass_enabled;
+    rr["bypassed_in_debug"] = bypassed_in_debug;
+    rr["blocking"] = raw_blocking && !bypassed_in_debug;
+    return rr;
+}
+
 json StationHttpServer::build_current_state_response() {
-    const json rr = red_rabbit_.status_json();
+    const json rr = build_effective_red_rabbit_status();
     const bool rr_blocking = rr.value("blocking", true);
     const std::string rr_block_reason =
         rr.value("hard_locked", false) ? "RED_RABBIT_HARD_LOCK" : "RED_RABBIT_CHALLENGE_REQUIRED";
@@ -398,7 +422,7 @@ void StationHttpServer::register_station_routes() {
             {"station_identity", cam_state.value("station_identity", json::object())},
             {"evidence_policy", cam_state.value("evidence_policy", json::object())},
             {"ffmpeg", evidence::probe_ffmpeg_capabilities(false).to_json()},
-            {"red_rabbit", red_rabbit_.status_json()},
+            {"red_rabbit", build_effective_red_rabbit_status()},
             {"hal_dio", dio_health_to_json(dio)},
             {"mes", mes_worker_ ? mes_worker_->status_json() : json::object()},
             {"tube_alignment", camera_.tube_alignment_status_json()},

@@ -529,6 +529,32 @@ void test_sqlite_storage_and_migration() {
     REQUIRE_EQ(purge_all.value("vacuumed", false), true);
     REQUIRE(!std::filesystem::exists(ev_file.file_path));
     REQUIRE_EQ(db.cycle_summary_all().value("total", -1), 0);
+
+    // Regression: legacy configuration_history with null camera_width/camera_height/thresholds must not throw on open
+    {
+        ScopedTempDir legacy_tmp;
+        const auto null_cfg_db_path = legacy_tmp.path() / "station.sqlite3";
+        sqlite3* raw = nullptr;
+        REQUIRE_EQ(sqlite3_open(path_to_utf8(null_cfg_db_path).c_str(), &raw), SQLITE_OK);
+        const char* setup_sql =
+            "CREATE TABLE configuration_history("
+            "config_version INTEGER PRIMARY KEY, roi_config_version TEXT NOT NULL, "
+            "created_at_utc TEXT NOT NULL, changed_by TEXT NOT NULL, config_json TEXT NOT NULL);"
+            "INSERT INTO configuration_history VALUES(0, 'ROI_UNCALIBRATED', '2026-11-21T15:37:55.917+00:00', 'system', "
+            "'{\"config_version\":0,\"roi_config_version\":\"ROI_UNCALIBRATED\",\"camera_device_id\":null,"
+            "\"camera_width\":null,\"camera_height\":null,\"camera_covers_both_ends\":true,\"rois\":{},"
+            "\"thresholds\":{\"hand_glove_confidence\":null,\"stable_state_ms\":500}}');";
+        char* err_msg = nullptr;
+        REQUIRE_EQ(sqlite3_exec(raw, setup_sql, nullptr, nullptr, &err_msg), SQLITE_OK);
+        sqlite3_close(raw);
+
+        StationDatabase legacy_db(legacy_tmp.path());
+        const json legacy_cfg = legacy_db.get_config();
+        REQUIRE_EQ(legacy_cfg.value("camera_width", 0), kDefaultCameraWidth);
+        REQUIRE_EQ(legacy_cfg.value("camera_height", 0), kDefaultCameraHeight);
+        LiveCameraEngine legacy_cam(0);
+        legacy_cam.update_config(legacy_cfg);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -1452,6 +1478,34 @@ void test_red_rabbit_challenge_and_hash_chain_audit() {
     const std::string admin_tok = json::parse(pin_res->body).value("admin_token", "");
     httplib::Headers admin_hdrs = {{"X-Admin-Token", admin_tok}};
 
+    // 9A-2. Desktop debug mode skips CHALLENGE_REQUIRED when debug_bypass=true, but strict mode immediately enforces it
+    {
+        REQUIRE_EQ(cli.Post("/api/camera/work_mode", admin_hdrs, R"({"work_mode":"debug"})", "application/json")->status, 200);
+        auto st_dbg = cli.Get("/api/state");
+        REQUIRE(st_dbg != nullptr && st_dbg->status == 200);
+        const json st_dbg_j = json::parse(st_dbg->body);
+        REQUIRE_EQ(st_dbg_j.value("red_rabbit_blocking", true), false);
+        REQUIRE_EQ(st_dbg_j["red_rabbit"].value("bypassed_in_debug", false), true);
+        REQUIRE_EQ(st_dbg_j["red_rabbit"].value("state", ""), "CHALLENGE_REQUIRED");
+
+        REQUIRE_EQ(cli.Post("/api/red_rabbit/debug_bypass", admin_hdrs, R"({"enabled":false})", "application/json")->status, 200);
+        auto st_dbg_no = cli.Get("/api/state");
+        REQUIRE(st_dbg_no != nullptr && st_dbg_no->status == 200);
+        REQUIRE_EQ(json::parse(st_dbg_no->body).value("red_rabbit_blocking", false), true);
+
+        REQUIRE_EQ(cli.Post("/api/red_rabbit/debug_bypass", admin_hdrs, R"({"enabled":true})", "application/json")->status, 200);
+        auto st_dbg_yes = cli.Get("/api/state");
+        REQUIRE(st_dbg_yes != nullptr && st_dbg_yes->status == 200);
+        REQUIRE_EQ(json::parse(st_dbg_yes->body).value("red_rabbit_blocking", true), false);
+
+        REQUIRE_EQ(cli.Post("/api/camera/work_mode", admin_hdrs, R"({"work_mode":"strict"})", "application/json")->status, 200);
+        auto st_strict = cli.Get("/api/state");
+        REQUIRE(st_strict != nullptr && st_strict->status == 200);
+        const json st_strict_j = json::parse(st_strict->body);
+        REQUIRE_EQ(st_strict_j.value("red_rabbit_blocking", false), true);
+        REQUIRE_EQ(st_strict_j["red_rabbit"].value("bypassed_in_debug", true), false);
+    }
+
     json exp_payload = {
         {"sample_uid", "RR-NG-EXPIRED-999"},
         {"sample_type", "NG_OOD"},
@@ -1552,8 +1606,18 @@ void test_red_rabbit_challenge_and_hash_chain_audit() {
     REQUIRE_EQ(hard_j.value("hard_locked", false), true);
     REQUIRE_EQ(hard_j["last_lock_event"].value("reason_code", ""), "CRITICAL_NG_MISSED_AS_PASS");
 
-    // Cannot start new challenge while hard-locked
+    // Cannot start new challenge while hard-locked; switching to debug mode MUST NOT bypass CHALLENGE_HARD_LOCK
     REQUIRE_EQ(cli.Post("/api/red_rabbit/sessions/start", "{}", "application/json")->status, 409);
+    REQUIRE_EQ(cli.Post("/api/camera/work_mode", admin_hdrs, R"({"work_mode":"debug"})", "application/json")->status, 200);
+    {
+        auto st_hl_dbg = cli.Get("/api/state");
+        REQUIRE(st_hl_dbg != nullptr && st_hl_dbg->status == 200);
+        const json hl_j = json::parse(st_hl_dbg->body);
+        REQUIRE_EQ(hl_j.value("red_rabbit_blocking", false), true);
+        REQUIRE_EQ(hl_j["red_rabbit"].value("bypassed_in_debug", true), false);
+        REQUIRE_EQ(hl_j["red_rabbit"].value("state", ""), "CHALLENGE_HARD_LOCK");
+    }
+    REQUIRE_EQ(cli.Post("/api/camera/work_mode", admin_hdrs, R"({"work_mode":"strict"})", "application/json")->status, 200);
 
     // Unlock requires admin token + >= 6 char comment, and returns to CHALLENGE_REQUIRED (never PROD_READY)
     REQUIRE_EQ(
@@ -4051,6 +4115,28 @@ void test_evidence_policy_watermark_and_ffmpeg_video() {
         REQUIRE_EQ(pj["policy"].value("operator_id", ""), "OP_303");
         REQUIRE_EQ(pj["policy"].value("video_fps", 0), 30);
         REQUIRE_EQ(pj["policy"].value("disable_audio", false), true);
+
+        auto get_pol = cli.Get("/api/evidence/policy");
+        REQUIRE(get_pol != nullptr && get_pol->status == 200);
+        const json gp = json::parse(get_pol->body);
+        REQUIRE(gp["policy"].contains("updated_at_utc"));
+        REQUIRE(gp["policy"].contains("changed_by"));
+        auto roundtrip_put = cli.Put(
+            "/api/evidence/policy",
+            admin_hdrs,
+            gp["policy"].dump(),
+            "application/json"
+        );
+        REQUIRE(roundtrip_put != nullptr && roundtrip_put->status == 200);
+
+        auto bogus_put = cli.Put(
+            "/api/evidence/policy",
+            admin_hdrs,
+            R"({"bogus_field":1})",
+            "application/json"
+        );
+        REQUIRE(bogus_put != nullptr && bogus_put->status == 422);
+        REQUIRE_EQ(json::parse(bogus_put->body).value("detail", ""), "EXTRA_FIELD_FORBIDDEN:bogus_field");
 
         auto st_res = cli.Get("/api/state");
         REQUIRE(st_res != nullptr && st_res->status == 200);

@@ -142,6 +142,15 @@ export function LiveStudioWorkspace({
               <h2>全景画面</h2>
               <span className="sub mono">720P · 25 FPS</span>
               <div className="right">
+                {isAlarmLatched && (
+                  <button
+                    type="button"
+                    className="btn bad sm"
+                    onClick={() => onSimulate("reset")}
+                  >
+                    报警复位
+                  </button>
+                )}
                 <button
                   type="button"
                   className={`btn ghost sm ${mirrorHorizontal ? "btn-active" : ""}`}

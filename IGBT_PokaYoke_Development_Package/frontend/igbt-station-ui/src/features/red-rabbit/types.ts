@@ -60,6 +60,8 @@ export interface StationLockAuditRow {
 export interface RedRabbitStatus {
   station_id: string
   strict_enabled: boolean
+  debug_bypass_enabled?: boolean
+  bypassed_in_debug?: boolean
   state: RedRabbitState
   blocking: boolean
   hard_locked: boolean

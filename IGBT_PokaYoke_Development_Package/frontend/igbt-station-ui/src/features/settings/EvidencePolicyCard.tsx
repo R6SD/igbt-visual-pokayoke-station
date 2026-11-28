@@ -25,6 +25,37 @@ interface NetworkRefreshResponse {
   ffmpeg?: Partial<FfmpegCapabilities>
 }
 
+function pickPolicyFields(
+  src: Partial<StationEvidencePolicy>,
+  base: StationEvidencePolicy
+): StationEvidencePolicy {
+  return {
+    line_name: src.line_name ?? base.line_name,
+    station_id: src.station_id ?? base.station_id,
+    operator_id: src.operator_id ?? base.operator_id,
+    bound_adapter_mac: src.bound_adapter_mac ?? base.bound_adapter_mac,
+    enforce_fixed_ip: src.enforce_fixed_ip ?? base.enforce_fixed_ip,
+    expected_fixed_ip: src.expected_fixed_ip ?? base.expected_fixed_ip,
+    watermark_enabled: src.watermark_enabled ?? base.watermark_enabled,
+    wm_show_timestamp: src.wm_show_timestamp ?? base.wm_show_timestamp,
+    wm_show_lan_ip: src.wm_show_lan_ip ?? base.wm_show_lan_ip,
+    wm_show_line_station: src.wm_show_line_station ?? base.wm_show_line_station,
+    wm_show_operator_id: src.wm_show_operator_id ?? base.wm_show_operator_id,
+    wm_show_cycle_lot: src.wm_show_cycle_lot ?? base.wm_show_cycle_lot,
+    wm_show_reason: src.wm_show_reason ?? base.wm_show_reason,
+    retain_raw_frames: src.retain_raw_frames ?? base.retain_raw_frames,
+    video_enabled: src.video_enabled ?? base.video_enabled,
+    video_container: src.video_container ?? base.video_container,
+    video_codec: src.video_codec ?? base.video_codec,
+    video_fps: src.video_fps ?? base.video_fps,
+    rate_control_mode: src.rate_control_mode ?? base.rate_control_mode,
+    crf: src.crf ?? base.crf,
+    target_bitrate_kbps: src.target_bitrate_kbps ?? base.target_bitrate_kbps,
+    max_bitrate_kbps: src.max_bitrate_kbps ?? base.max_bitrate_kbps,
+    disable_audio: true,
+  }
+}
+
 function estimateClipSizeMb(policy: StationEvidencePolicy): string {
   const durationSec = 7
   const kbps =
@@ -67,11 +98,7 @@ export function EvidencePolicyCard({
 
   const applyServerSnapshot = useCallback((res: EvidencePolicyResponse) => {
     if (res.policy) {
-      setPolicy((prev) => ({
-        ...prev,
-        ...res.policy,
-        disable_audio: true,
-      }))
+      setPolicy((prev) => pickPolicyFields(res.policy!, prev))
     }
     if (res.network) {
       setNetwork((prev) => ({
@@ -127,13 +154,15 @@ export function EvidencePolicyCard({
   const handleSave = async () => {
     setSaving(true)
     try {
-      const payload = {
-        ...policy,
-        line_name: policy.line_name.trim() || "一线",
-        station_id: policy.station_id.trim() || "ST-01",
-        operator_id: policy.operator_id.trim() || "OP_STATION_01",
-        disable_audio: true as const,
-      }
+      const payload = pickPolicyFields(
+        {
+          ...policy,
+          line_name: policy.line_name.trim() || "一线",
+          station_id: policy.station_id.trim() || "ST-01",
+          operator_id: policy.operator_id.trim() || "OP_STATION_01",
+        },
+        defaultEvidencePolicy
+      )
       const res = await api<EvidencePolicyResponse>(
         "/api/evidence/policy",
         {

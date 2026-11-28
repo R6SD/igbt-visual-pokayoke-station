@@ -68,6 +68,7 @@ StationHttpServer::StationHttpServer(
       camera_(camera),
       training_(training),
       options_(std::move(options)),
+      debug_bypass_red_rabbit_(options_.debug_bypass_red_rabbit),
       red_rabbit_(
           db_,
           "STATION_01",

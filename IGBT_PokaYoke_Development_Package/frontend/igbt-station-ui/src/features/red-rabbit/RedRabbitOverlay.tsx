@@ -91,7 +91,10 @@ export function RedRabbitOverlay({
   flash,
 }: RedRabbitOverlayProps) {
   const rrState = redRabbit?.state ?? "PROD_READY"
-  const isBlocking = rrState === "CHALLENGE_REQUIRED" || rrState === "CHALLENGE_HARD_LOCK"
+  const isBypassedInDebug =
+    Boolean(redRabbit?.bypassed_in_debug) && rrState !== "CHALLENGE_HARD_LOCK"
+  const isBlocking =
+    !isBypassedInDebug && (rrState === "CHALLENGE_REQUIRED" || rrState === "CHALLENGE_HARD_LOCK")
   const visible = isBlocking || manualOpen
 
   const [operatorId, setOperatorId] = useState("OP_01")
@@ -126,6 +129,25 @@ export function RedRabbitOverlay({
       setAuditLoading(false)
     }
   }, [loadAudit])
+
+  const handleSwitchDebugMode = () => {
+    if (!adminToken) {
+      onOpenEngineerAuth()
+      flash("请先验证工程师口令以切换至桌面调试模式")
+      return
+    }
+    void runAction("debug_mode", async () => {
+      await rrRequest(
+        "/api/camera/work_mode",
+        {
+          method: "POST",
+          body: JSON.stringify({ work_mode: "debug" }),
+        },
+        adminToken
+      )
+      flash("已切至桌面调试模式（免首检）；切回车间严格模式将恢复强制点检")
+    })
+  }
 
   useEffect(() => {
     if (!visible) return
@@ -332,9 +354,15 @@ export function RedRabbitOverlay({
                     : "红兔点检审计与金样管理"}
               </h2>
               <p className="rr-header-sub">
-                <span>触发原因：{triggerLabel}</span>
-                <span>·</span>
-                <span>策略：1 OK + 2 NG 随机挑战（AEC-Q101）</span>
+                {isBypassedInDebug ? (
+                  <span>桌面调试免首检已生效（切回车间严格模式将立即强制点检）</span>
+                ) : (
+                  <>
+                    <span>触发原因：{triggerLabel}</span>
+                    <span>·</span>
+                    <span>策略：1 OK + 2 NG 随机挑战（AEC-Q101）</span>
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -343,6 +371,17 @@ export function RedRabbitOverlay({
             <span className={`tag ${chainValid ? "pass" : "alarm"} mono`}>
               {chainValid ? `SHA-256 链完整 (${checkedRows})` : "审计链异常"}
             </span>
+            {isBlocking && rrState === "CHALLENGE_REQUIRED" && (
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={handleSwitchDebugMode}
+                disabled={Boolean(busyAction)}
+                title="仅用于桌面调试，切回车间严格模式将立即强制点检"
+              >
+                切至桌面调试
+              </button>
+            )}
             <button
               type="button"
               className="btn ghost sm"

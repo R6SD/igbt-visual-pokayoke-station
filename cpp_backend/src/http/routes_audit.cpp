@@ -292,7 +292,23 @@ void StationHttpServer::register_audit_routes() {
     }));
 
     svr_.Get("/api/red_rabbit/status", wrap_handler([this](const httplib::Request&, httplib::Response& res) {
-        send_json(res, 200, red_rabbit_.status_json());
+        send_json(res, 200, build_effective_red_rabbit_status());
+    }));
+
+    svr_.Post("/api/red_rabbit/debug_bypass", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
+        const json body = parse_json_body_or_throw(req);
+        if (!body.is_object() || body.size() != 1 ||
+            !body.contains("enabled") || !body["enabled"].is_boolean()) {
+            throw DatabaseHttpError(422, "INVALID_DEBUG_BYPASS_PAYLOAD");
+        }
+        const bool enabled = body["enabled"].get<bool>();
+        debug_bypass_red_rabbit_.store(enabled);
+        send_json(res, 200, json{
+            {"debug_bypass_enabled", enabled},
+            {"work_mode", camera_.get_work_mode()},
+            {"red_rabbit", build_effective_red_rabbit_status()}
+        });
     }));
 
     svr_.Get("/api/red_rabbit/samples", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {

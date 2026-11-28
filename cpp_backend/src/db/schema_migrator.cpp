@@ -11,6 +11,25 @@ using db_internal::TransactionGuard;
 using db_internal::bind_text;
 using db_internal::col_text;
 
+namespace {
+
+int json_int_or(const json& obj, const char* key, int fallback) {
+    if (obj.is_object() && obj.contains(key) &&
+        obj[key].is_number_integer() && !obj[key].is_boolean()) {
+        return obj[key].get<int>();
+    }
+    return fallback;
+}
+
+std::string json_str_or(const json& obj, const char* key, const std::string& fallback = {}) {
+    if (obj.is_object() && obj.contains(key) && obj[key].is_string()) {
+        return obj[key].get<std::string>();
+    }
+    return fallback;
+}
+
+}  // namespace
+
 void StationDatabase::open_and_initialize() {
     std::lock_guard<std::mutex> lock(mutex_);
     std::error_code ec;
@@ -274,7 +293,7 @@ void StationDatabase::open_and_initialize() {
             if (ver == 0 && roi_ver == "ROI_UNCALIBRATED") {
                 json parsed = json::parse(cfg_str, nullptr, false);
                 if (!parsed.is_discarded() && parsed.is_object() &&
-                    parsed.value("camera_width", 0) != kDefaultCameraWidth &&
+                    json_int_or(parsed, "camera_width", 0) != kDefaultCameraWidth &&
                     (!parsed.contains("rois") || parsed["rois"].empty())) {
                     parsed["camera_width"] = kDefaultCameraWidth;
                     parsed["camera_height"] = kDefaultCameraHeight;
@@ -396,7 +415,7 @@ void StationDatabase::backfill_legacy_cycle_sources_unlocked() {
                     has_station_marker = true;
                     continue;
                 }
-                const std::string op_ev = meta.value("operation_event", "");
+                const std::string op_ev = json_str_or(meta, "operation_event");
                 if (kSimEvents.find(op_ev) != kSimEvents.end()) {
                     has_sim_evidence = true;
                 } else if (op_ev == "LIVE_CAMERA_MANUAL_CAPTURE" ||
@@ -424,17 +443,17 @@ void StationDatabase::backfill_legacy_cycle_sources_unlocked() {
                     has_station_marker = true;
                     continue;
                 }
-                if (payload.value("record_type", "") == "STATE_TRANSITION") {
+                if (json_str_or(payload, "record_type") == "STATE_TRANSITION") {
                     continue;
                 }
                 all_trans = false;
                 if (ev_type == "LIVE_CAPTURE" ||
                     ev_type.rfind("SAMPLE_", 0) == 0 ||
-                    payload.value("live_stream_url", "") == "/api/camera/stream" ||
-                    payload.value("state_source", "") == "live") {
+                    json_str_or(payload, "live_stream_url") == "/api/camera/stream" ||
+                    json_str_or(payload, "state_source") == "live") {
                     has_live_marker = true;
                 } else if (ev_type.rfind("EVIDENCE_", 0) == 0 &&
-                           kSimEvents.find(payload.value("operation_event", "")) != kSimEvents.end()) {
+                           kSimEvents.find(json_str_or(payload, "operation_event")) != kSimEvents.end()) {
                     has_sim_evidence = true;
                 } else {
                     has_station_marker = true;

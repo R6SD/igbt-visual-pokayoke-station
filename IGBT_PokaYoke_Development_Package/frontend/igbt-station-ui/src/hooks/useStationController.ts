@@ -707,8 +707,16 @@ export function useStationController() {
   const camH = Number(state.camera_height) || DEFAULT_CAMERA_HEIGHT
   const redRabbit = (state.red_rabbit as RedRabbitStatus | undefined) ?? null
   const rrState = redRabbit?.state ?? "PROD_READY"
+  const rrBypassed = Boolean(redRabbit?.bypassed_in_debug) && rrState !== "CHALLENGE_HARD_LOCK"
   const rrBadgeTone = rrState === "CHALLENGE_HARD_LOCK" ? "bad" : rrState === "CHALLENGE_REQUIRED" ? "warn" : "ok"
-  const rrBadgeLabel = rrState === "CHALLENGE_HARD_LOCK" ? "红兔硬锁" : rrState === "CHALLENGE_REQUIRED" ? "红兔待检" : "红兔合格"
+  const rrBadgeLabel =
+    rrState === "CHALLENGE_HARD_LOCK"
+      ? "红兔硬锁"
+      : rrBypassed
+        ? "调试免首检"
+        : rrState === "CHALLENGE_REQUIRED"
+          ? "红兔待检"
+          : "红兔合格"
 
   return {
     showShowcase,

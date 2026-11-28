@@ -1,7 +1,8 @@
 param(
     [int]$Port = 8765,
     [string]$WorkMode = "strict",
-    [string]$DataDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) "data")
+    [string]$DataDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) "data"),
+    [switch]$RequireRedRabbitInDebug
 )
 $ErrorActionPreference = "Stop"
 $pkgRoot = Split-Path -Parent $PSScriptRoot
@@ -20,6 +21,10 @@ $env:IGBT_DATA_DIR = [System.IO.Path]::GetFullPath($DataDirectory)
 $env:IGBT_WEB_DIST_DIR = Join-Path $pkgRoot "web\dist"
 $env:IGBT_ENABLE_LIVE_CAMERA = "1"
 $env:IGBT_WORK_MODE = $WorkMode
+$env:IGBT_DEBUG_BYPASS_RED_RABBIT = if ($RequireRedRabbitInDebug) { "0" } else { "1" }
+if ($WorkMode -eq "debug" -and -not $RequireRedRabbitInDebug) {
+    Write-Host "Desktop debug mode: Red Rabbit cold-boot/periodic challenge bypass is enabled (strict mode still enforces it)."
+}
 if (-not $env:IGBT_ADMIN_TOKEN) {
     $env:IGBT_ADMIN_TOKEN = Read-Host "Set a local administrator token"
 }

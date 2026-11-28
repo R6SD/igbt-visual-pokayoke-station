@@ -46,6 +46,8 @@ describe("EvidencePolicyCard & SnapshotModal video playback", () => {
             target_bitrate_kbps: 600,
             max_bitrate_kbps: 1200,
             disable_audio: true,
+            updated_at_utc: "2026-11-28T17:00:00Z",
+            changed_by: "engineer",
           },
           network: {
             adapters: [
@@ -107,6 +109,8 @@ describe("EvidencePolicyCard & SnapshotModal video playback", () => {
     expect(body.line_name).toBe("二线")
     expect(body.video_fps).toBe(30)
     expect(body.disable_audio).toBe(true)
+    expect("changed_by" in body).toBe(false)
+    expect("updated_at_utc" in body).toBe(false)
     expect(onSaved).toHaveBeenCalledTimes(1)
 
     vi.unstubAllGlobals()

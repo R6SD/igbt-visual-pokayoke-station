@@ -83,6 +83,7 @@ struct StationServerOptions {
     std::filesystem::path assets_dir;
     bool enable_live_camera{false};
     std::string initial_work_mode{"strict"};
+    bool debug_bypass_red_rabbit{true};
     std::optional<AdamModbusConfig> adam_config;
     std::optional<MesClientConfig> mes_config;
 };
@@ -154,11 +155,14 @@ private:
     json build_current_state_response();
     json build_offline_live_state() const;
     static json apply_validity_gate(json state);
+    bool is_red_rabbit_effectively_blocking() const;
+    json build_effective_red_rabbit_status();
 
     StationDatabase& db_;
     LiveCameraEngine& camera_;
     TrainingManager& training_;
     StationServerOptions options_;
+    std::atomic<bool> debug_bypass_red_rabbit_{true};
     EngineerSessionAuth auth_;
     std::unique_ptr<IDioInterlock> interlock_;
     std::unique_ptr<MesSyncWorker> mes_worker_;

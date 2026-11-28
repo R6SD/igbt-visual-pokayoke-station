@@ -59,6 +59,30 @@ export function SettingsSubView({
   const activeRois = both ? roiNames : roiNames.slice(0, 3)
   const showAux = Boolean(state.show_auxiliary_rois)
   const workMode = state.work_mode === "strict" ? "strict" : "debug"
+  const debugBypassRr = state.red_rabbit?.debug_bypass_enabled !== false
+  const [togglingBypass, setTogglingBypass] = useState(false)
+
+  const toggleDebugBypassRr = async () => {
+    setTogglingBypass(true)
+    try {
+      const next = !debugBypassRr
+      await api<Data>(
+        "/api/red_rabbit/debug_bypass",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: next }),
+        },
+        token
+      )
+      flash(next ? "桌面调试免首检已开启（仅产线严格模式强制弹出）" : "已关闭桌面调试免首检")
+      await onSaved()
+    } catch (err) {
+      flash(`切换失败：${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setTogglingBypass(false)
+    }
+  }
 
   const loadPresetFrame = useCallback((src: string) => {
     const im = new Image()
@@ -347,6 +371,26 @@ export function SettingsSubView({
                 >
                   车间严格
                 </button>
+              </div>
+
+              <div className="toggle-row">
+                <div className="toggle-copy">
+                  <b>桌面调试免首检</b>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={debugBypassRr}
+                  aria-label="桌面调试免首检开关"
+                  disabled={togglingBypass}
+                  className={`studio-switch ${debugBypassRr ? "on" : ""}`}
+                  onClick={() => void toggleDebugBypassRr()}
+                >
+                  <span className="studio-switch-thumb" />
+                </button>
+              </div>
+              <div className="evidence-hint-row">
+                <span>仅在「桌面调试」模式跳过开机红兔首检，切回「车间严格」立即强制弹出</span>
               </div>
             </section>
 

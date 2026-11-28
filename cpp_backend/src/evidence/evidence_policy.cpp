@@ -358,8 +358,13 @@ StationEvidencePolicy validate_evidence_policy_patch(
         "disable_audio"
     };
 
+    static const std::set<std::string> kReadOnlyMetadata = {
+        "updated_at_utc", "changed_by"
+    };
+
     for (auto it = payload.begin(); it != payload.end(); ++it) {
-        if (kAllowed.find(it.key()) == kAllowed.end()) {
+        if (kAllowed.find(it.key()) == kAllowed.end() &&
+            kReadOnlyMetadata.find(it.key()) == kReadOnlyMetadata.end()) {
             throw std::invalid_argument("EXTRA_FIELD_FORBIDDEN:" + it.key());
         }
     }

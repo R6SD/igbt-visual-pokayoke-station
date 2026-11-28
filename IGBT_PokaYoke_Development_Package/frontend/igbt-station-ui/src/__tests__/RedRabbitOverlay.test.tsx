@@ -248,4 +248,85 @@ describe("RedRabbitOverlay", () => {
     expect(flash).toHaveBeenCalledWith("硬锁已解除，已退回至红兔重新挑战状态")
     expect(onUpdated).toHaveBeenCalled()
   })
+
+  it("hides blocking overlay when bypassed_in_debug=true and lets engineers switch CHALLENGE_REQUIRED to debug", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes("/api/red_rabbit/audit")) return mockJsonResponse(baseAudit)
+      if (url.includes("/api/camera/work_mode")) return mockJsonResponse({ work_mode: "debug" })
+      return mockJsonResponse({}, 404)
+    })
+    vi.stubGlobal("fetch", fetchMock)
+
+    const bypassedRr: RedRabbitStatus = {
+      ...baseRr,
+      blocking: false,
+      debug_bypass_enabled: true,
+      bypassed_in_debug: true,
+    }
+
+    const onCloseManual = vi.fn()
+    const onUpdated = vi.fn()
+    const flash = vi.fn()
+
+    const { rerender } = render(
+      <RedRabbitOverlay
+        state={baseState}
+        redRabbit={bypassedRr}
+        adminToken="admin_secret_1"
+        manualOpen={false}
+        onCloseManual={onCloseManual}
+        onOpenEngineerAuth={vi.fn()}
+        onUpdated={onUpdated}
+        flash={flash}
+      />
+    )
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument()
+
+    rerender(
+      <RedRabbitOverlay
+        state={baseState}
+        redRabbit={bypassedRr}
+        adminToken="admin_secret_1"
+        manualOpen={true}
+        onCloseManual={onCloseManual}
+        onOpenEngineerAuth={vi.fn()}
+        onUpdated={onUpdated}
+        flash={flash}
+      />
+    )
+    await act(async () => {
+      await flushMicrotasks()
+    })
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    expect(screen.getByText(/桌面调试免首检已生效/)).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "关闭红兔审计面板" })).toBeInTheDocument()
+
+    rerender(
+      <RedRabbitOverlay
+        state={baseState}
+        redRabbit={baseRr}
+        adminToken="admin_secret_1"
+        manualOpen={false}
+        onCloseManual={onCloseManual}
+        onOpenEngineerAuth={vi.fn()}
+        onUpdated={onUpdated}
+        flash={flash}
+      />
+    )
+    await act(async () => {
+      await flushMicrotasks()
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "切至桌面调试" }))
+      await flushMicrotasks()
+    })
+
+    const modeCall = fetchMock.mock.calls.find(([u]) => String(u) === "/api/camera/work_mode")
+    expect(modeCall).toBeDefined()
+    expect((modeCall?.[1] as RequestInit).body).toBe(JSON.stringify({ work_mode: "debug" }))
+    expect(onUpdated).toHaveBeenCalled()
+    expect(flash).toHaveBeenCalledWith("已切至桌面调试模式（免首检）；切回车间严格模式将恢复强制点检")
+    vi.unstubAllGlobals()
+  })
 })
