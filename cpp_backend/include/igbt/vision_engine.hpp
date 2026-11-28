@@ -536,6 +536,65 @@ private:
     );
     cv::Mat render_gdi_badge(const std::string& utf8_text, const cv::Scalar& bg_bgr);
 
+    struct BurstDispatchItem {
+        std::string cycle_id;
+        std::string reason;
+        double trigger_mono{0.0};
+        std::vector<BufferedFrame> frames;
+    };
+
+    struct AutoCaptureDispatch {
+        bool fire{false};
+        AutoCaptureConfig config{};
+        AutoSampleCallback callback;
+    };
+
+    AutoCaptureDispatch evaluate_auto_capture_locked(
+        int64_t current_frame_id,
+        const cv::Mat& raw_label_crop
+    );
+    void record_transition_and_burst_locked(
+        const cv::Mat& frame,
+        int64_t current_frame_id,
+        double capture_ts,
+        double fsm_now,
+        bool changed,
+        const std::string& prev_fsm,
+        const std::string& active_fsm_state,
+        const std::string& active_outcome,
+        const std::optional<std::string>& active_reason,
+        const std::optional<std::string>& active_cycle_id,
+        std::string& queued_event_id,
+        bool& queued_needs_evidence,
+        bool& active_burst_just_started,
+        std::vector<BurstDispatchItem>& bursts_to_enqueue
+    );
+    void advance_active_burst_locked(
+        const cv::Mat& frame,
+        int64_t current_frame_id,
+        double capture_ts,
+        bool active_burst_just_started,
+        std::vector<BurstDispatchItem>& bursts_to_enqueue
+    );
+    void publish_hud_and_flush_outputs(
+        const cv::Mat& frame,
+        const ROISet& rois,
+        const TrackResult& tr,
+        const ClassificationResult& cls,
+        const ContactCandidate& tracked,
+        const cv::Mat& raw_label_crop,
+        const Box& eval_box,
+        bool view_valid,
+        bool hud_bare_violation,
+        bool hud_alarm_latched,
+        const std::string& work_mode_now,
+        bool show_aux_now,
+        const std::string& queued_event_id,
+        bool queued_needs_evidence,
+        std::vector<BurstDispatchItem>& bursts_to_enqueue,
+        const AutoCaptureDispatch& auto_dispatch
+    );
+
     std::size_t flush_pending_transitions();
     static cv::Mat crop_norm(const cv::Mat& frame, const Box& box);
 

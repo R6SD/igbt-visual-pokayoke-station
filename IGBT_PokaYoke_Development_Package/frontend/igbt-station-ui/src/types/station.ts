@@ -1,0 +1,208 @@
+import {
+  Camera,
+  ClipboardList,
+  Cpu,
+  Database,
+  HardDrive,
+  Server,
+  Sliders,
+} from "lucide-react"
+import type { Data } from "@/lib/station"
+
+export type Role = "operator" | "engineer"
+export type EngineerStep = "monitor" | "collect" | "train" | "records_settings"
+export type RecordsSettingsTab = "records" | "storage" | "mes" | "settings"
+export type CycleFilter = "ALL" | "PASS" | "ALARM" | "VIEW_INVALID"
+export type SampleLabel = "complete" | "crossed_out" | "covered" | "absent" | "unknown_challenge"
+export type AutoCaptureLabel = "complete" | "crossed_out" | "covered" | "absent"
+export type SampleFilter = "" | SampleLabel
+
+export interface AutoCaptureState {
+  enabled: boolean
+  every_n_frames: number
+  label: AutoCaptureLabel
+  pipe_color: string
+  physical_tube_id: string
+  max_samples: number
+  captured_count: number
+}
+
+export interface ConfirmDialogState {
+  title: string
+  description: string
+  consequences?: string[]
+  confirmLabel: string
+  tone: "warn" | "danger"
+  requireCheckLabel?: string
+  requiresInventory?: boolean
+  onConfirm: () => Promise<void>
+}
+
+export interface StoredEngineerSession {
+  token: string
+  expiresAt: number
+  lastActiveAt: number
+  idleTimeoutMs: number
+}
+
+export const ENGINEER_SESSION_KEY = "igbt_engineer_session_v1"
+export const IDLE_LOCK_MS = 30 * 60 * 1000
+export const DEFAULT_CAMERA_WIDTH = 1280
+export const DEFAULT_CAMERA_HEIGHT = 720
+export const POLL_TIMEOUT_MS = 4000
+export const MIN_ROI_SPAN = 0.005
+
+export const roiNames = ["tube_roi", "label_roi", "label_contact_roi", "left_grip_zone", "right_grip_zone"]
+export const roiLabels: Record<string, string> = {
+  tube_roi: "料管整体",
+  label_roi: "防呆标签",
+  label_contact_roi: "标签接触",
+  left_grip_zone: "左握持区",
+  right_grip_zone: "右握持区",
+}
+export const roiColors = ["#e2531b", "#2f6fdb", "#d43d8f", "#8a5cd6", "#1e9b55"]
+
+export const defaultStandardRois: Record<string, [number, number, number, number]> = {
+  tube_roi: [0.16, 0.42, 0.84, 0.58],
+  label_roi: [0.43, 0.45, 0.57, 0.55],
+  label_contact_roi: [0.4, 0.38, 0.6, 0.62],
+  left_grip_zone: [0.16, 0.34, 0.31, 0.82],
+  right_grip_zone: [0.69, 0.34, 0.84, 0.82],
+}
+
+export const simScenarios: { id: string; label: string; tone?: string }[] = [
+  { id: "a_pass", label: "划除放行" },
+  { id: "b_pass", label: "遮挡放行" },
+  { id: "c_pass", label: "脱落放行" },
+  { id: "alarm", label: "未处理报警", tone: "bad" },
+  { id: "glare_invalid", label: "反光受阻", tone: "warn" },
+  { id: "reset", label: "恢复实时" },
+]
+
+export const thresholdFields: [string, string, string][] = [
+  ["hand_glove_confidence", "手套置信", "0.01"],
+  ["label_min_confidence", "分类置信", "0.01"],
+  ["label_min_margin", "置信差值", "0.01"],
+  ["stable_state_ms", "稳定毫秒", "1"],
+  ["min_stable_frames", "稳定帧数", "1"],
+  ["min_laplacian_variance", "清晰下限", "0.1"],
+  ["min_brightness", "亮度下限", "1"],
+  ["max_brightness", "亮度上限", "1"],
+  ["max_overexposed_fraction", "反光上限", "0.01"],
+]
+
+export const engineerSteps: { id: EngineerStep; label: string; icon: typeof Camera }[] = [
+  { id: "monitor", label: "实时监控", icon: Camera },
+  { id: "collect", label: "采集标注", icon: Database },
+  { id: "train", label: "训练部署", icon: Cpu },
+  { id: "records_settings", label: "记录设置", icon: Sliders },
+]
+
+export const sampleClassDefs: {
+  id: SampleLabel
+  title: string
+  short: string
+}[] = [
+  { id: "complete", title: "抓拍 · 完整", short: "完整" },
+  { id: "crossed_out", title: "抓拍 · 已划除", short: "已划除" },
+  { id: "covered", title: "抓拍 · 已遮挡", short: "已遮挡" },
+  { id: "absent", title: "抓拍 · 已脱落", short: "已脱落" },
+  { id: "unknown_challenge", title: "抓拍 · 挑战", short: "挑战" },
+]
+
+export const sampleFilterOptions: { id: SampleFilter; label: string }[] = [
+  { id: "", label: "全部" },
+  { id: "complete", label: "完整" },
+  { id: "crossed_out", label: "已划除" },
+  { id: "covered", label: "已遮挡" },
+  { id: "absent", label: "已脱落" },
+  { id: "unknown_challenge", label: "挑战" },
+]
+
+export const step4SubTabs: { id: RecordsSettingsTab; label: string; icon: typeof ClipboardList }[] = [
+  { id: "records", label: "周期记录", icon: ClipboardList },
+  { id: "storage", label: "存储管理", icon: HardDrive },
+  { id: "mes", label: "MES 发件箱", icon: Server },
+  { id: "settings", label: "系统参数", icon: Sliders },
+]
+
+export function parseAutoCapture(raw: unknown): AutoCaptureState | null {
+  if (!raw || typeof raw !== "object") return null
+  const src =
+    "auto_capture" in (raw as Record<string, unknown>) &&
+    typeof (raw as Record<string, unknown>).auto_capture === "object" &&
+    (raw as Record<string, unknown>).auto_capture !== null
+      ? ((raw as Record<string, unknown>).auto_capture as Record<string, unknown>)
+      : (raw as Record<string, unknown>)
+  if (typeof src.enabled !== "boolean" && src.captured_count === undefined && src.every_n_frames === undefined) {
+    return null
+  }
+  const rawLabel = String(src.label || "complete")
+  const validLabel: AutoCaptureLabel =
+    rawLabel === "crossed_out" || rawLabel === "covered" || rawLabel === "absent" ? rawLabel : "complete"
+  return {
+    enabled: Boolean(src.enabled),
+    every_n_frames: Math.max(1, Number(src.every_n_frames) || 10),
+    label: validLabel,
+    pipe_color: String(src.pipe_color || "yellow"),
+    physical_tube_id: String(src.physical_tube_id || "UNGROUPED"),
+    max_samples: Math.max(1, Number(src.max_samples) || 200),
+    captured_count: Math.max(0, Number(src.captured_count) || 0),
+  }
+}
+
+export function toHeaderValue(raw: string, fallback: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return fallback
+  if (/^[\x20-\x7E]+$/.test(trimmed)) return trimmed
+  return encodeURIComponent(trimmed)
+}
+
+export function isValidRoiBox(box: unknown): box is [number, number, number, number] {
+  if (!Array.isArray(box) || box.length !== 4) return false
+  const [x1, y1, x2, y2] = box.map(Number)
+  if (![x1, y1, x2, y2].every(Number.isFinite)) return false
+  return x1 >= 0 && y1 >= 0 && x2 <= 1 && y2 <= 1 && x2 - x1 >= MIN_ROI_SPAN && y2 - y1 >= MIN_ROI_SPAN
+}
+
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  return Boolean(target.closest('input, textarea, select, [contenteditable="true"]'))
+}
+
+export function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  return Boolean(
+    target.closest(
+      'button, a[href], input, select, textarea, summary, details, [contenteditable="true"], [role="button"], [role="link"], [role="tab"], [role="switch"], [role="checkbox"], [role="radio"], [role="menuitem"], [role="combobox"], [role="listbox"], [role="option"], [role="slider"]'
+    )
+  )
+}
+
+export function readStoredThemePreference(): "light" | "dark" {
+  const q = new URLSearchParams(window.location.search).get("theme")
+  if (q === "dark" || q === "light") return q
+  try {
+    return window.localStorage.getItem("igbt-ui-theme") === "dark" ? "dark" : "light"
+  } catch {
+    return "light"
+  }
+}
+
+export function writeStoredThemePreference(nextTheme: "light" | "dark"): void {
+  try {
+    window.localStorage.setItem("igbt-ui-theme", nextTheme)
+  } catch {
+    /* 保留内存状态 */
+  }
+}
+
+export function getClassCounts(ds: Data): Record<string, number> {
+  return ds?.class_counts || ds?.counts_by_class || {}
+}
+
+export function isDatasetReady(ds: Data): boolean {
+  return Boolean(ds?.ready_to_train ?? ds?.ready_for_training)
+}

@@ -27,6 +27,10 @@ $StrictPatterns = @(
     '^src/db/sqlite_helpers\.hpp$',
     '^src/http_server\.cpp$',
     '^src/http/.*',
+    '^src/training_manager\.cpp$',
+    '^src/training/(training_internal\.hpp|(coco_dataset_io|dataset_sample_store|dataset_bootstrap|training_orchestrator|mlp_trainer)\.cpp)$',
+    '^src/vision_engine\.cpp$',
+    '^src/vision/(vision_internal\.hpp|(view_and_contact|simulation_engine|optics_calib|camera_dshow|model_and_frame_access|target_tracker|hud_renderer|label_roi_and_calib|vision_evidence_dispatch|vision_pipeline)\.cpp)$',
     '^tests/test_golden_replay\.cpp$',
     '^tests/golden_frame_synth\.hpp$'
 )

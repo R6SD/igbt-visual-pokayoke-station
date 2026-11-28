@@ -4,9 +4,9 @@
     "cppcheck_version":  "Cppcheck 2.18.3",
     "files":  {
                   "src/database.cpp":  {
-                                           "clang_tidy":  13,
-                                           "cppcheck":  1,
-                                           "total":  14
+                                           "clang_tidy":  0,
+                                           "cppcheck":  0,
+                                           "total":  0
                                        },
                   "src/db/mes_outbox_repo.cpp":  {
                                                      "clang_tidy":  2,
@@ -29,9 +29,9 @@
                                                       "total":  1
                                                   },
                   "src/http_server.cpp":  {
-                                              "clang_tidy":  20,
-                                              "cppcheck":  3,
-                                              "total":  23
+                                              "clang_tidy":  0,
+                                              "cppcheck":  0,
+                                              "total":  0
                                           },
                   "src/main.cpp":  {
                                        "clang_tidy":  1,
@@ -54,9 +54,9 @@
                                                                "total":  1
                                                            },
                   "src/training_manager.cpp":  {
-                                                   "clang_tidy":  2,
+                                                   "clang_tidy":  0,
                                                    "cppcheck":  0,
-                                                   "total":  2
+                                                   "total":  0
                                                },
                   "src/vision/hand_glove_detector.cpp":  {
                                                              "clang_tidy":  1,
@@ -74,9 +74,9 @@
                                                        "total":  0
                                                    },
                   "src/vision_engine.cpp":  {
-                                                "clang_tidy":  7,
-                                                "cppcheck":  2,
-                                                "total":  9
+                                                "clang_tidy":  0,
+                                                "cppcheck":  0,
+                                                "total":  0
                                             },
                   "tests/test_cpp_station.cpp":  {
                                                      "clang_tidy":  4,

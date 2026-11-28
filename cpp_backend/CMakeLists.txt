@@ -26,10 +26,27 @@ find_library(SQLITE3_LIBRARY NAMES sqlite3 libsqlite3 REQUIRED)
 set(IGBT_CORE_SOURCES
     src/fsm.cpp
     src/vision_engine.cpp
+    src/vision/vision_internal.hpp
+    src/vision/view_and_contact.cpp
+    src/vision/simulation_engine.cpp
+    src/vision/optics_calib.cpp
+    src/vision/camera_dshow.cpp
+    src/vision/model_and_frame_access.cpp
+    src/vision/target_tracker.cpp
+    src/vision/hud_renderer.cpp
+    src/vision/label_roi_and_calib.cpp
+    src/vision/vision_evidence_dispatch.cpp
+    src/vision/vision_pipeline.cpp
     src/vision/tube_geometry.cpp
     src/vision/hand_glove_detector.cpp
     src/vision/label_ood_classifier.cpp
     src/training_manager.cpp
+    src/training/training_internal.hpp
+    src/training/coco_dataset_io.cpp
+    src/training/dataset_sample_store.cpp
+    src/training/dataset_bootstrap.cpp
+    src/training/training_orchestrator.cpp
+    src/training/mlp_trainer.cpp
     src/training/onnx_model_registry.cpp
     src/database.cpp
     src/db/schema_migrator.cpp
