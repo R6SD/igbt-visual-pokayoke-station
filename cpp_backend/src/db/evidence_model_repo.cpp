@@ -137,6 +137,87 @@ json StationDatabase::upload_evidence_bytes(
     };
 }
 
+json StationDatabase::register_burst_video_evidence(
+    const std::string& raw_cycle_id,
+    const std::string& relpath,
+    const std::string& mime_type,
+    const std::string& sha256_hex_str,
+    int frame_count,
+    const json& metadata
+) {
+    const std::string cycle_id = validate_cycle_id(raw_cycle_id);
+    const auto full_path = data_root_ / path_from_utf8(relpath);
+    std::error_code ec;
+    if (!is_path_within(evidence_root_, full_path) || !std::filesystem::is_regular_file(full_path, ec)) {
+        throw DatabaseHttpError(404, "VIDEO_EVIDENCE_FILE_MISSING");
+    }
+
+    const std::string now = utc_now_iso();
+    const std::string evidence_id = random_token_hex(16);
+    const std::string clean_mime = mime_type.empty() ? "video/mp4" : mime_type;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    TransactionGuard tx(db_);
+    {
+        StmtGuard chk(db_, "SELECT 1 FROM cycles WHERE cycle_id=?;");
+        bind_text(chk.get(), 1, cycle_id);
+        if (sqlite3_step(chk.get()) != SQLITE_ROW) {
+            StmtGuard ins_c(
+                db_,
+                "INSERT INTO cycles(cycle_id,created_at_utc,updated_at_utc,final_outcome,fsm_state,source) "
+                "VALUES(?,?,?,'ALARM','ALARM','live');"
+            );
+            bind_text(ins_c.get(), 1, cycle_id);
+            bind_text(ins_c.get(), 2, now);
+            bind_text(ins_c.get(), 3, now);
+            sqlite3_step(ins_c.get());
+        }
+    }
+
+    const std::string ev_id = insert_event_unlocked(
+        cycle_id,
+        "ALARM_VIDEO_ARCHIVED",
+        metadata.is_object() ? metadata : json::object(),
+        std::nullopt,
+        std::nullopt,
+        std::string("ALARM"),
+        std::string("FFMPEG_VIDEO_ARCHIVED"),
+        std::nullopt,
+        static_cast<int64_t>(std::max(0, frame_count)),
+        std::nullopt,
+        now
+    );
+
+    {
+        const std::string meta_str = (metadata.is_object() ? metadata : json::object()).dump();
+        StmtGuard ins_evd(db_, "INSERT INTO evidence VALUES(?,?,?,?,?,?,?,?,?,?,?);");
+        bind_text(ins_evd.get(), 1, evidence_id);
+        bind_text(ins_evd.get(), 2, cycle_id);
+        bind_text(ins_evd.get(), 3, ev_id);
+        bind_text(ins_evd.get(), 4, now);
+        bind_text(ins_evd.get(), 5, "anomaly_video");
+        bind_text(ins_evd.get(), 6, relpath);
+        bind_text(ins_evd.get(), 7, clean_mime);
+        bind_text(ins_evd.get(), 8, sha256_hex_str);
+        sqlite3_bind_int64(ins_evd.get(), 9, static_cast<int64_t>(std::max(1, frame_count)));
+        bind_double_or_null(ins_evd.get(), 10, std::nullopt);
+        bind_text(ins_evd.get(), 11, meta_str);
+        if (sqlite3_step(ins_evd.get()) != SQLITE_DONE) {
+            throw std::runtime_error(std::string("Failed to register video evidence: ") + sqlite3_errmsg(db_));
+        }
+    }
+
+    tx.commit();
+    return json{
+        {"evidence_id", evidence_id},
+        {"cycle_id", cycle_id},
+        {"kind", "anomaly_video"},
+        {"mime_type", clean_mime},
+        {"sha256", sha256_hex_str},
+        {"url", "/api/evidence/" + evidence_id + "/file"}
+    };
+}
+
 json StationDatabase::archive_dataset_sample_evidence(
     const std::vector<uint8_t>& frame_jpeg,
     const json& sample_info,

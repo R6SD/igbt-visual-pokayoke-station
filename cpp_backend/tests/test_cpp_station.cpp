@@ -10,6 +10,7 @@
 #endif
 
 #include "igbt/http_server.hpp"
+#include "igbt/evidence/ffmpeg_video_encoder.hpp"
 
 #include <sqlite3.h>
 
@@ -3788,6 +3789,376 @@ void test_v46_mes_outbox_antimix_and_degradation() {
     server.stop();
 }
 
+std::string run_ffprobe_stdout(const std::filesystem::path& ffprobe_exe, const std::filesystem::path& video_path) {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE read_pipe = nullptr;
+    HANDLE write_pipe = nullptr;
+    if (!CreatePipe(&read_pipe, &write_pipe, &sa, 0)) {
+        return {};
+    }
+    SetHandleInformation(read_pipe, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring cmd =
+        L"\"" + ffprobe_exe.wstring() +
+        L"\" -v error -show_entries stream=codec_type,r_frame_rate -of default=noprint_wrappers=1 \"" +
+        video_path.wstring() + L"\"";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = write_pipe;
+    si.hStdError = write_pipe;
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        ffprobe_exe.c_str(),
+        cmd.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        CREATE_NO_WINDOW,
+        nullptr,
+        nullptr,
+        &si,
+        &pi
+    );
+    CloseHandle(write_pipe);
+    std::string out;
+    if (ok) {
+        char buf[1024];
+        DWORD got = 0;
+        while (ReadFile(read_pipe, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            out.append(buf, buf + got);
+        }
+        WaitForSingleObject(pi.hProcess, 10000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    CloseHandle(read_pipe);
+    return out;
+}
+
+void test_evidence_policy_watermark_and_ffmpeg_video() {
+    // 14A. LAN adapter enumeration & IP drift detection
+    {
+        const auto adapters = evidence::detect_lan_adapters();
+        for (const auto& ad : adapters) {
+            REQUIRE(!ad.ipv4.empty());
+            REQUIRE(ad.ipv4 != "127.0.0.1");
+            REQUIRE(ad.ipv4.rfind("169.254.", 0) != 0);
+        }
+
+        evidence::StationEvidencePolicy pol;
+        const auto net_ok = evidence::resolve_network_identity(pol);
+        REQUIRE(!net_ok.resolved_ip.empty());
+        REQUIRE(!net_ok.ip_drift_detected);
+
+        pol.enforce_fixed_ip = true;
+        pol.expected_fixed_ip = "203.0.113.250";
+        const auto net_drift = evidence::resolve_network_identity(pol);
+        REQUIRE(net_drift.ip_drift_detected);
+
+        pol.expected_fixed_ip = net_ok.resolved_ip;
+        const auto net_match = evidence::resolve_network_identity(pol);
+        REQUIRE(!net_match.ip_drift_detected);
+    }
+
+    // 14B. Ring buffer FPS presets (5 / 15 / 25 / 30 FPS)
+    {
+        const auto rb5 = evidence::ring_buffer_params_for_fps(5);
+        REQUIRE_EQ(rb5.stride, 5);
+        REQUIRE_EQ(rb5.pre_capacity, static_cast<std::size_t>(25));
+        REQUIRE_EQ(rb5.post_frames, 10);
+        REQUIRE_EQ(rb5.effective_input_fps, 5);
+
+        const auto rb15 = evidence::ring_buffer_params_for_fps(15);
+        REQUIRE(rb15.stride <= 2);
+        REQUIRE(rb15.pre_capacity >= 25u);
+
+        const auto rb25 = evidence::ring_buffer_params_for_fps(25);
+        REQUIRE_EQ(rb25.stride, 1);
+        REQUIRE_EQ(rb25.pre_capacity, static_cast<std::size_t>(50));
+        REQUIRE_EQ(rb25.post_frames, 50);
+
+        const auto rb30 = evidence::ring_buffer_params_for_fps(30);
+        REQUIRE_EQ(rb30.stride, 1);
+        REQUIRE_EQ(rb30.pre_capacity, static_cast<std::size_t>(50));
+        REQUIRE_EQ(rb30.post_frames, 50);
+        REQUIRE_EQ(rb30.effective_input_fps, 25);
+    }
+
+    // 14C. GDI Chinese Traceability Watermark Rendering
+    {
+        cv::Mat frame(720, 1280, CV_8UC3, cv::Scalar(120, 120, 120));
+        evidence::StationEvidencePolicy wm_pol;
+        wm_pol.line_name = "二线";
+        wm_pol.station_id = "ST-09";
+        wm_pol.operator_id = "OP_9988";
+
+        evidence::WatermarkMetadata wm_meta;
+        wm_meta.timestamp_local_ms = "2026-11-28 23:40:00.123";
+        wm_meta.lan_ip = "192.168.10.22";
+        wm_meta.line_name = "二线";
+        wm_meta.station_id = "ST-09";
+        wm_meta.operator_id = "OP_9988";
+        wm_meta.cycle_id = "CYC_WM_14";
+        wm_meta.lot_id = "LOT_14";
+        wm_meta.outcome = "ALARM";
+        wm_meta.reason = "BARE_HAND_VIOLATION";
+
+        evidence::burn_traceability_watermark(frame, wm_pol, wm_meta);
+
+        const cv::Scalar top_mean = cv::mean(frame(cv::Rect(0, 0, 1280, 600)));
+        REQUIRE(std::abs(top_mean[0] - 120.0) < 0.5);
+
+        cv::Mat footer_gray;
+        cv::cvtColor(frame(cv::Rect(0, 668, 1280, 52)), footer_gray, cv::COLOR_BGR2GRAY);
+        const cv::Scalar footer_mean = cv::mean(footer_gray);
+        double min_v = 0.0;
+        double max_v = 0.0;
+        cv::minMaxLoc(footer_gray, &min_v, &max_v);
+        REQUIRE(footer_mean[0] < 95.0);
+        REQUIRE(max_v >= 200.0);
+    }
+
+    ScopedTempDir tmp;
+    const auto web_dir = tmp.path() / "web_dist";
+    std::filesystem::create_directories(web_dir);
+    const std::string html = "<!doctype html><html><body>Evidence Policy v4.9</body></html>";
+    REQUIRE(write_file_bytes_atomic(web_dir / "index.html", html.data(), html.size()));
+
+    // 14D. Direct FFmpeg 30 FPS fMP4 Pure-Video (-an) Encode + ffprobe stream validation
+    const auto caps = evidence::probe_ffmpeg_capabilities(true);
+    REQUIRE(caps.available);
+    {
+        std::vector<cv::Mat> frames;
+        for (int i = 0; i < 10; ++i) {
+            cv::Mat m(360, 640, CV_8UC3, cv::Scalar(40 + i * 12, 80, 160));
+            evidence::StationEvidencePolicy fp;
+            evidence::WatermarkMetadata fm;
+            fm.timestamp_local_ms = "2026-11-28 23:40:01." + std::to_string(100 + i * 33);
+            fm.lan_ip = "192.168.10.22";
+            fm.line_name = "二线";
+            fm.station_id = "ST-09";
+            fm.operator_id = "OP_9988";
+            fm.cycle_id = "DIRECT_30FPS";
+            fm.outcome = "ALARM";
+            fm.reason = "LABEL_NOT_HANDLED";
+            evidence::burn_traceability_watermark(m, fp, fm);
+            frames.push_back(std::move(m));
+        }
+
+        evidence::StationEvidencePolicy enc_pol;
+        enc_pol.video_container = "fmp4";
+        enc_pol.video_codec = "auto_h264";
+        enc_pol.video_fps = 30;
+        enc_pol.rate_control_mode = "cbr";
+        enc_pol.target_bitrate_kbps = 800;
+        enc_pol.max_bitrate_kbps = 1200;
+        enc_pol.disable_audio = true;
+
+        const auto enc_res = evidence::encode_frames_to_video(
+            frames,
+            25,
+            enc_pol,
+            tmp.path() / "direct_30fps_test"
+        );
+        REQUIRE(enc_res.ok);
+        REQUIRE_EQ(enc_res.output_fps, 30);
+        REQUIRE_EQ(enc_res.mime_type, "video/mp4");
+        REQUIRE(enc_res.size_bytes > 1000);
+        REQUIRE_EQ(enc_res.sha256.size(), 64u);
+        REQUIRE(std::filesystem::exists(enc_res.file_path));
+
+        const auto ffprobe_exe = evidence::find_ffmpeg_executable().parent_path() / "ffprobe.exe";
+        if (std::filesystem::exists(ffprobe_exe)) {
+            const std::string probe_out = run_ffprobe_stdout(ffprobe_exe, enc_res.file_path);
+            REQUIRE(probe_out.find("codec_type=video") != std::string::npos);
+            REQUIRE(probe_out.find("codec_type=audio") == std::string::npos);
+        }
+    }
+
+    // 14E. HTTP Policy API + Locked-Disabled Audio 422 + Async Burst Archival + 206 Range Streaming
+    StationDatabase db(tmp.path());
+    LiveCameraEngine cam(0);
+    TrainingManager training(tmp.path());
+
+    StationServerOptions opts;
+    opts.host = "127.0.0.1";
+    opts.port = 0;
+    opts.data_dir = tmp.path();
+    opts.web_dist_dir = web_dir;
+    opts.enable_live_camera = false;
+
+    StationHttpServer server(db, cam, training, opts);
+    server.auth().set_env_override("IGBT_ENGINEER_PIN", "271828");
+    const int port = server.start_background();
+    REQUIRE(port > 0);
+    httplib::Client cli("127.0.0.1", port);
+
+    {
+        auto net_res = cli.Get("/api/system/network");
+        REQUIRE(net_res != nullptr && net_res->status == 200);
+        const json nj = json::parse(net_res->body);
+        REQUIRE(nj.contains("network") && !nj["network"].value("resolved_ip", "").empty());
+        REQUIRE(nj.contains("ffmpeg") && nj["ffmpeg"].value("available", false));
+    }
+
+    auto pin_res = cli.Post("/api/auth/verify", R"({"passcode":"271828"})", "application/json");
+    REQUIRE(pin_res != nullptr && pin_res->status == 200);
+    const std::string token = json::parse(pin_res->body).value("admin_token", "");
+    REQUIRE(!token.empty());
+    const httplib::Headers admin_hdrs{{"X-Admin-Token", token}};
+
+    {
+        auto bad_audio = cli.Put(
+            "/api/evidence/policy",
+            admin_hdrs,
+            R"({"disable_audio":false})",
+            "application/json"
+        );
+        REQUIRE(bad_audio != nullptr && bad_audio->status == 422);
+        REQUIRE_EQ(json::parse(bad_audio->body).value("detail", ""), "AUDIO_RECORDING_LOCKED_DISABLED");
+
+        auto bad_fps = cli.Put(
+            "/api/evidence/policy",
+            admin_hdrs,
+            R"({"video_fps":12})",
+            "application/json"
+        );
+        REQUIRE(bad_fps != nullptr && bad_fps->status == 422);
+        REQUIRE_EQ(json::parse(bad_fps->body).value("detail", ""), "INVALID_VIDEO_FPS");
+
+        const json valid_patch = {
+            {"line_name", "三线"},
+            {"station_id", "ST-03"},
+            {"operator_id", "OP_303"},
+            {"video_enabled", true},
+            {"video_container", "fmp4"},
+            {"video_codec", "auto_h264"},
+            {"video_fps", 30},
+            {"rate_control_mode", "crf"},
+            {"crf", 23},
+            {"retain_raw_frames", true},
+            {"disable_audio", true}
+        };
+        auto put_ok = cli.Put("/api/evidence/policy", admin_hdrs, valid_patch.dump(), "application/json");
+        REQUIRE(put_ok != nullptr && put_ok->status == 200);
+        const json pj = json::parse(put_ok->body);
+        REQUIRE_EQ(pj["policy"].value("line_name", ""), "三线");
+        REQUIRE_EQ(pj["policy"].value("station_id", ""), "ST-03");
+        REQUIRE_EQ(pj["policy"].value("operator_id", ""), "OP_303");
+        REQUIRE_EQ(pj["policy"].value("video_fps", 0), 30);
+        REQUIRE_EQ(pj["policy"].value("disable_audio", false), true);
+
+        auto st_res = cli.Get("/api/state");
+        REQUIRE(st_res != nullptr && st_res->status == 200);
+        const json sj = json::parse(st_res->body);
+        REQUIRE_EQ(sj.value("operator_anon_id", ""), "OP_303");
+        REQUIRE_EQ(sj["station_identity"].value("line_name", ""), "三线");
+        REQUIRE_EQ(sj["station_identity"].value("station_id", ""), "ST-03");
+    }
+
+    // Async writer with dual retention + FFmpeg burst video -> HTTP Range 206 test
+    const auto saved_pol = evidence::evidence_policy_from_json(db.get_evidence_policy());
+    {
+        AsyncEvidenceWriter writer(db.evidence_root(), 4, 0.0);
+        writer.set_video_archived_callback(
+            [&](const std::string& cid,
+                const std::string& relpath,
+                const std::string& mime,
+                const std::string& sha,
+                int fcount,
+                const json& meta) {
+                (void)db.register_burst_video_evidence(cid, relpath, mime, sha, fcount, meta);
+            }
+        );
+
+        std::vector<BufferedFrame> burst_frames;
+        for (int i = 0; i < 8; ++i) {
+            burst_frames.push_back(BufferedFrame{
+                100 + i,
+                1000.0 + i * 0.04,
+                make_synthetic_station_frame(640, 360)
+            });
+        }
+        evidence::WatermarkMetadata wm_meta;
+        wm_meta.timestamp_local_ms = "2026-11-28 23:41:00.000";
+        wm_meta.lan_ip = "192.168.10.33";
+        wm_meta.line_name = saved_pol.line_name;
+        wm_meta.station_id = saved_pol.station_id;
+        wm_meta.operator_id = saved_pol.operator_id;
+        wm_meta.cycle_id = "LIVE_TEST14_VIDEO";
+        wm_meta.outcome = "ALARM";
+        wm_meta.reason = "LABEL_NOT_HANDLED";
+
+        REQUIRE(writer.enqueue_burst(
+            "LIVE_TEST14_VIDEO",
+            "LABEL_NOT_HANDLED",
+            std::move(burst_frames),
+            1000.0,
+            saved_pol,
+            wm_meta,
+            25
+        ));
+        writer.stop_and_drain();
+        const json ws = writer.stats_json();
+        REQUIRE_EQ(ws.value("written_videos", static_cast<uint64_t>(0)), static_cast<uint64_t>(1));
+        REQUIRE_EQ(ws.value("written_frames", static_cast<uint64_t>(0)), static_cast<uint64_t>(8));
+    }
+
+    int raw_jpgs = 0;
+    const auto burst_dir = db.evidence_root() / "bursts" / "LIVE_TEST14_VIDEO";
+    REQUIRE(std::filesystem::exists(burst_dir));
+    for (const auto& ent : std::filesystem::directory_iterator(burst_dir)) {
+        if (ent.path().extension() == ".jpg") {
+            ++raw_jpgs;
+        }
+    }
+    REQUIRE_EQ(raw_jpgs, 8);
+
+    std::string video_ev_id;
+    {
+        auto ev_res = cli.Get("/api/evidence?limit=20");
+        REQUIRE(ev_res != nullptr && ev_res->status == 200);
+        const json ev_list = json::parse(ev_res->body);
+        for (const auto& item : ev_list) {
+            if (item.value("cycle_id", "") == "LIVE_TEST14_VIDEO" &&
+                item.value("kind", "") == "anomaly_video") {
+                video_ev_id = item.value("evidence_id", "");
+                REQUIRE_EQ(item.value("mime_type", ""), "video/mp4");
+                break;
+            }
+        }
+        REQUIRE(!video_ev_id.empty());
+    }
+
+    {
+        auto full_res = cli.Get("/api/evidence/" + video_ev_id + "/file");
+        REQUIRE(full_res != nullptr && full_res->status == 200);
+        REQUIRE_EQ(full_res->get_header_value("Accept-Ranges"), "bytes");
+        const std::size_t total_len = full_res->body.size();
+        REQUIRE(total_len > 1000u);
+
+        httplib::Headers rng_hdrs{{"Range", "bytes=0-255"}};
+        auto part_res = cli.Get("/api/evidence/" + video_ev_id + "/file", rng_hdrs);
+        REQUIRE(part_res != nullptr && part_res->status == 206);
+        REQUIRE_EQ(
+            part_res->get_header_value("Content-Range"),
+            "bytes 0-255/" + std::to_string(total_len)
+        );
+        REQUIRE_EQ(part_res->body.size(), 256u);
+        REQUIRE(part_res->body == full_res->body.substr(0, 256));
+
+        httplib::Headers bad_rng{{"Range", "bytes=999999999-"}};
+        auto rng_416 = cli.Get("/api/evidence/" + video_ev_id + "/file", bad_rng);
+        REQUIRE(rng_416 != nullptr && rng_416->status == 416);
+    }
+
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -3811,6 +4182,7 @@ int main() {
         {"11. v4.4 P0-3 RANSAC Tube Alignment, TUBE_ALIGN_FAIL Gate, NanoDet GFL & 2/10 Hysteresis", test_v44_ransac_alignment_nanodet_and_hysteresis},
         {"12. v4.5 ONNX Label Classifier, Energy/Mahalanobis Dual-Gate OOD & Model Registry", test_v45_onnx_label_ood_dual_gate_and_registry},
         {"13. v4.6 MES Transactional Outbox, Lot Anti-Mix & Graded Offline Degradation", test_v46_mes_outbox_antimix_and_degradation},
+        {"14. v4.9 Station Identity, Traceability Watermark, FFmpeg 30fps Pure-Video (-an) & Range 206", test_evidence_policy_watermark_and_ffmpeg_video},
     };
 
     int passed = 0;

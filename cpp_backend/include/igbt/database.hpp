@@ -94,6 +94,19 @@ public:
     json get_camera_optics() const;
     json save_camera_optics(const json& payload, const std::string& actor);
 
+    // Station Identity, Watermark & FFmpeg Video Policy (v4.9)
+    json get_evidence_policy() const;
+    json save_evidence_policy(const json& payload, const std::string& actor);
+
+    json register_burst_video_evidence(
+        const std::string& cycle_id,
+        const std::string& relpath,
+        const std::string& mime_type,
+        const std::string& sha256_hex_str,
+        int frame_count,
+        const json& metadata
+    );
+
     // Cycles & Events CRUD
     json list_cycles(int limit = 100) const;
     json list_cycle_events(const std::string& cycle_id, int limit = 200) const;

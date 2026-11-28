@@ -283,6 +283,127 @@ void LiveCameraEngine::stop_async_writer() {
     async_evidence_writer_.stop_and_drain();
 }
 
+void LiveCameraEngine::set_evidence_policy(
+    const evidence::StationEvidencePolicy& policy,
+    const evidence::NetworkIdentitySnapshot& net_snapshot
+) {
+    const auto ring_cfg = evidence::ring_buffer_params_for_fps(policy.video_fps);
+    std::lock_guard<std::mutex> lk(mutex_);
+    evidence_policy_ = policy;
+    network_identity_ = net_snapshot;
+    burst_stride_ = ring_cfg.stride;
+    burst_post_frames_ = ring_cfg.post_frames;
+    burst_input_fps_ = ring_cfg.effective_input_fps;
+    pre_trigger_ring_.reconfigure(ring_cfg.pre_capacity, ring_cfg.stride);
+
+    state_["operator_anon_id"] = evidence_policy_.operator_id;
+    state_["evidence_policy"] = evidence::evidence_policy_to_json(evidence_policy_);
+    state_["station_identity"] = json{
+        {"line_name", evidence_policy_.line_name},
+        {"station_id", evidence_policy_.station_id},
+        {"operator_id", evidence_policy_.operator_id},
+        {"resolved_ip", network_identity_.resolved_ip},
+        {"resolved_mac", network_identity_.resolved_mac},
+        {"resolved_adapter_name", network_identity_.resolved_adapter_name},
+        {"bound_adapter_mac", evidence_policy_.bound_adapter_mac},
+        {"enforce_fixed_ip", network_identity_.enforce_fixed_ip},
+        {"expected_fixed_ip", network_identity_.expected_fixed_ip},
+        {"ip_drift_detected", network_identity_.ip_drift_detected},
+        {"active_lot_id", active_lot_id_.empty() ? json(nullptr) : json(active_lot_id_)}
+    };
+    if (raw_frame_state_.is_object()) {
+        raw_frame_state_["operator_anon_id"] = state_["operator_anon_id"];
+        raw_frame_state_["evidence_policy"] = state_["evidence_policy"];
+        raw_frame_state_["station_identity"] = state_["station_identity"];
+    }
+}
+
+void LiveCameraEngine::refresh_network_identity() {
+    evidence::StationEvidencePolicy policy_copy;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        policy_copy = evidence_policy_;
+    }
+    const auto net = evidence::resolve_network_identity(policy_copy);
+    std::lock_guard<std::mutex> lk(mutex_);
+    network_identity_ = net;
+    state_["station_identity"] = json{
+        {"line_name", evidence_policy_.line_name},
+        {"station_id", evidence_policy_.station_id},
+        {"operator_id", evidence_policy_.operator_id},
+        {"resolved_ip", network_identity_.resolved_ip},
+        {"resolved_mac", network_identity_.resolved_mac},
+        {"resolved_adapter_name", network_identity_.resolved_adapter_name},
+        {"bound_adapter_mac", evidence_policy_.bound_adapter_mac},
+        {"enforce_fixed_ip", network_identity_.enforce_fixed_ip},
+        {"expected_fixed_ip", network_identity_.expected_fixed_ip},
+        {"ip_drift_detected", network_identity_.ip_drift_detected},
+        {"active_lot_id", active_lot_id_.empty() ? json(nullptr) : json(active_lot_id_)}
+    };
+}
+
+json LiveCameraEngine::get_evidence_policy_status_json() const {
+    std::lock_guard<std::mutex> lk(mutex_);
+    return json{
+        {"policy", evidence::evidence_policy_to_json(evidence_policy_)},
+        {"network", network_identity_.to_json()},
+        {"ring", json{
+            {"stride", burst_stride_},
+            {"post_frames", burst_post_frames_},
+            {"input_fps", burst_input_fps_},
+            {"pre_capacity", pre_trigger_ring_.capacity()}
+        }}
+    };
+}
+
+void LiveCameraEngine::set_video_archived_callback(AsyncEvidenceWriter::VideoArchivedCallback cb) {
+    async_evidence_writer_.set_video_archived_callback(std::move(cb));
+}
+
+void LiveCameraEngine::set_active_lot_id(const std::string& lot_id) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    if (active_lot_id_ == lot_id) {
+        return;
+    }
+    active_lot_id_ = lot_id;
+    if (state_.contains("station_identity") && state_["station_identity"].is_object()) {
+        state_["station_identity"]["active_lot_id"] =
+            active_lot_id_.empty() ? json(nullptr) : json(active_lot_id_);
+    }
+    if (raw_frame_state_.is_object() &&
+        raw_frame_state_.contains("station_identity") &&
+        raw_frame_state_["station_identity"].is_object()) {
+        raw_frame_state_["station_identity"]["active_lot_id"] =
+            active_lot_id_.empty() ? json(nullptr) : json(active_lot_id_);
+    }
+}
+
+std::vector<uint8_t> LiveCameraEngine::encode_watermarked_jpeg(
+    const cv::Mat& bgr,
+    const std::string& cycle_id,
+    const std::string& outcome,
+    const std::string& reason,
+    int jpeg_quality
+) const {
+    if (bgr.empty()) {
+        return {};
+    }
+    evidence::StationEvidencePolicy policy_copy;
+    evidence::WatermarkMetadata meta;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        policy_copy = evidence_policy_;
+        meta = build_watermark_meta_locked(cycle_id, outcome, reason);
+    }
+    cv::Mat out = bgr.clone();
+    if (policy_copy.watermark_enabled) {
+        evidence::burn_traceability_watermark(out, policy_copy, meta);
+    }
+    std::vector<uint8_t> encoded;
+    cv::imencode(".jpg", out, encoded, {cv::IMWRITE_JPEG_QUALITY, std::clamp(jpeg_quality, 50, 100)});
+    return encoded;
+}
+
 json LiveCameraEngine::get_state_json() const {
     std::lock_guard<std::mutex> lk(mutex_);
     json copy = state_;

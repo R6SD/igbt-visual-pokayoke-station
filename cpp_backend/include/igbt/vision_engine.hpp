@@ -2,6 +2,8 @@
 
 #include <igbt/async_evidence_writer.hpp>
 #include <igbt/common.hpp>
+#include <igbt/evidence/evidence_policy.hpp>
+#include <igbt/evidence/watermark_renderer.hpp>
 #include <igbt/fsm.hpp>
 #include <igbt/vision/hand_glove_detector.hpp>
 #include <igbt/vision/label_ood_classifier.hpp>
@@ -385,6 +387,23 @@ public:
     json async_evidence_stats() const;
     void stop_async_writer();
 
+    // v4.9 Station Identity, Traceability Watermark & FFmpeg Evidence Policy
+    void set_evidence_policy(
+        const evidence::StationEvidencePolicy& policy,
+        const evidence::NetworkIdentitySnapshot& net_snapshot
+    );
+    void refresh_network_identity();
+    json get_evidence_policy_status_json() const;
+    void set_video_archived_callback(AsyncEvidenceWriter::VideoArchivedCallback cb);
+    void set_active_lot_id(const std::string& lot_id);
+    std::vector<uint8_t> encode_watermarked_jpeg(
+        const cv::Mat& bgr,
+        const std::string& cycle_id = "",
+        const std::string& outcome = "MANUAL",
+        const std::string& reason = "MANUAL_CAPTURE",
+        int jpeg_quality = 92
+    ) const;
+
     // Thread-safe state, atomic capture & MJPEG streaming
     json get_state_json() const;
     AtomicCaptureSnapshot get_atomic_capture(
@@ -541,6 +560,9 @@ private:
         std::string reason;
         double trigger_mono{0.0};
         std::vector<BufferedFrame> frames;
+        std::optional<evidence::StationEvidencePolicy> policy;
+        std::optional<evidence::WatermarkMetadata> watermark_meta;
+        int input_fps{5};
     };
 
     struct AutoCaptureDispatch {
@@ -549,6 +571,11 @@ private:
         AutoSampleCallback callback;
     };
 
+    evidence::WatermarkMetadata build_watermark_meta_locked(
+        const std::string& cycle_id,
+        const std::string& outcome,
+        const std::string& reason
+    ) const;
     AutoCaptureDispatch evaluate_auto_capture_locked(
         int64_t current_frame_id,
         const cv::Mat& raw_label_crop
@@ -696,8 +723,18 @@ private:
         double trigger_mono{0.0};
         int post_frames_remaining{0};
         std::vector<BufferedFrame> frames;
+        std::optional<evidence::StationEvidencePolicy> policy;
+        std::optional<evidence::WatermarkMetadata> watermark_meta;
+        int input_fps{5};
     };
     ActiveBurstCapture active_burst_;
+
+    evidence::StationEvidencePolicy evidence_policy_;
+    evidence::NetworkIdentitySnapshot network_identity_;
+    std::string active_lot_id_;
+    int burst_stride_{5};
+    int burst_post_frames_{10};
+    int burst_input_fps_{5};
     cv::Mat last_auto_capture_gray_small_;
     std::optional<std::pair<double, double>> active_cycle_tube_center_;
     std::string active_cycle_pipe_color_;

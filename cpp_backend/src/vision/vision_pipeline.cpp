@@ -422,7 +422,7 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
                         nc.cycle_id = generate_live_cycle_id();
                         nc.capture_monotonic_s = capture_ts;
                         nc.pipe_color = (cls.pipe_color != "unknown") ? cls.pipe_color : "yellow";
-                        nc.operator_anon_id = "OP_STATION_01";
+                        nc.operator_anon_id = evidence_policy_.operator_id;
                         fsm_.process(nc, fsm_now);
                     }
 
@@ -509,7 +509,7 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
                         } else if (align_reused_low_conf) {
                             obs_ev.reason = "TUBE_ALIGN_LOW_CONF";
                         }
-                        obs_ev.operator_anon_id = "OP_STATION_01";
+                        obs_ev.operator_anon_id = evidence_policy_.operator_id;
                         fsm_.process(obs_ev, fsm_now);
 
                         if (fsm_.state() == FSMState::READY) {

@@ -49,6 +49,7 @@ function App() {
         modelsCount={c.models.length}
         totalCount={c.totalCount}
         refreshing={c.refreshing}
+        state={c.state}
         loginTriggerRef={c.loginTriggerRef}
         engineerEntryFocusRef={c.engineerEntryFocusRef}
         onToggleTheme={() => c.setTheme((cur) => (cur === "light" ? "dark" : "light"))}

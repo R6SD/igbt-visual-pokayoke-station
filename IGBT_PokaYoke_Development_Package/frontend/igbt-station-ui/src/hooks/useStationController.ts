@@ -651,14 +651,20 @@ export function useStationController() {
   }, [role, step, step4Tab, loadStorageOverview])
 
   const filmstripItems: FilmstripItem[] = cycles.slice(0, 20).map((c) => {
-    const matched = evidence.find((e) => e.cycle_id === c.cycle_id)
+    const imageEv = evidence.find((e) => e.cycle_id === c.cycle_id && e.kind !== "anomaly_video")
+    const videoEv = evidence.find((e) => e.cycle_id === c.cycle_id && e.kind === "anomaly_video")
+    const vMeta = videoEv?.metadata && typeof videoEv.metadata === "object" ? (videoEv.metadata as Data) : null
     return {
       id: c.cycle_id,
       cycleId: c.cycle_id,
       outcome: c.final_outcome || "WAITING",
-      url: matched?.url,
+      url: imageEv?.url,
+      videoUrl: videoEv?.url,
+      videoCodec: typeof vMeta?.video_codec === "string" ? vMeta.video_codec : undefined,
+      videoFps: typeof vMeta?.video_fps === "number" ? vMeta.video_fps : undefined,
+      videoSizeBytes: typeof vMeta?.size_bytes === "number" ? vMeta.size_bytes : undefined,
       timestamp: c.updated_at_utc || c.created_at_utc || "",
-      kind: matched?.kind,
+      kind: imageEv?.kind || videoEv?.kind,
       pipeColor: c.pipe_color,
       labelStatus: c.initial_label,
       reason: c.result_reason,

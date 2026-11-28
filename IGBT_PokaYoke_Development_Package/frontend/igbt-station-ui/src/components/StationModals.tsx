@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { AlertDialog, Dialog } from "radix-ui"
-import { ShieldAlert, X } from "lucide-react"
+import { Download, ShieldAlert, X } from "lucide-react"
 import { CameraFrame } from "@/components/CameraFrame"
 import type { FilmstripItem } from "@/components/Filmstrip"
 import { dateTimeOf, labelText, pipeText, reasonOf, verdictOf } from "@/lib/station"
@@ -155,10 +155,120 @@ export function ConfirmModal({ dialog, onClose }: { dialog: ConfirmDialogState |
   )
 }
 
-export function SnapshotModal({ item, onClose }: { item: FilmstripItem | null; onClose: () => void }) {
+function SnapshotModalBody({ item, onClose }: { item: FilmstripItem; onClose: () => void }) {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null)
-  const v = item ? verdictOf(item.outcome) : null
+  const v = verdictOf(item.outcome)
+  const [mediaMode, setMediaMode] = useState<"image" | "video">(
+    item.videoUrl && !item.url ? "video" : "image"
+  )
 
+  return (
+    <Dialog.Portal>
+      <Dialog.Overlay className="modal-scrim" />
+      <Dialog.Content
+        className="modal"
+        onOpenAutoFocus={(e) => {
+          e.preventDefault()
+          closeBtnRef.current?.focus()
+        }}
+      >
+        <header className="panel-head">
+          <Dialog.Title asChild>
+            <h2 id="snapshot-title">周期详情</h2>
+          </Dialog.Title>
+          <span className="sub mono">{item.cycleId}</span>
+          <div className="right">
+            <button ref={closeBtnRef} type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+        <Dialog.Description className="sr-only">
+          周期 {item.cycleId} 快照详情
+        </Dialog.Description>
+        <div className="panel-body">
+          {item.videoUrl && (
+            <div className="evidence-media-bar">
+              <div className="evidence-chips" role="group" aria-label="取证媒体切换">
+                {item.url && (
+                  <button
+                    type="button"
+                    aria-pressed={mediaMode === "image"}
+                    className={`sim-btn ${mediaMode === "image" ? "busy" : ""}`}
+                    onClick={() => setMediaMode("image")}
+                  >
+                    现场截图
+                  </button>
+                )}
+                <button
+                  type="button"
+                  aria-pressed={mediaMode === "video"}
+                  className={`sim-btn ${mediaMode === "video" ? "busy" : ""}`}
+                  onClick={() => setMediaMode("video")}
+                >
+                  无声取证视频
+                </button>
+              </div>
+              <a
+                href={item.videoUrl}
+                download={`${item.cycleId}.mp4`}
+                className="btn ghost sm"
+              >
+                <Download size={14} aria-hidden="true" />
+                下载视频
+              </a>
+            </div>
+          )}
+
+          {mediaMode === "video" && item.videoUrl ? (
+            <video
+              key={item.videoUrl}
+              className="evidence-video-player"
+              src={item.videoUrl}
+              controls
+              playsInline
+              muted
+              preload="metadata"
+            />
+          ) : (
+            <CameraFrame
+              src={item.url}
+              alt="周期证据快照"
+              emptyTitle="无快照图像"
+              errorTitle="快照不可用"
+            />
+          )}
+
+          <dl className="dl">
+            <dt>判定结果</dt>
+            <dd>
+              <span className={`tag ${v.tone}`}>{v.word}</span>
+            </dd>
+            <dt>判定原因</dt>
+            <dd>{reasonOf(item.reason) || "—"}</dd>
+            <dt>记录时间</dt>
+            <dd className="mono">{dateTimeOf(item.timestamp)}</dd>
+            <dt>料管颜色</dt>
+            <dd>{pipeText(item.pipeColor)}</dd>
+            <dt>初始标签</dt>
+            <dd>{labelText[item.labelStatus ?? ""] || "—"}</dd>
+            {item.videoUrl && (
+              <>
+                <dt>取证视频</dt>
+                <dd className="mono">
+                  {item.videoCodec || "MP4"} · {item.videoFps ?? 5} FPS · 无声音轨 (-an)
+                  {item.videoSizeBytes ? ` · ${(item.videoSizeBytes / 1024).toFixed(1)} KB` : ""}
+                </dd>
+              </>
+            )}
+          </dl>
+        </div>
+      </Dialog.Content>
+    </Dialog.Portal>
+  )
+}
+
+export function SnapshotModal({ item, onClose }: { item: FilmstripItem | null; onClose: () => void }) {
   return (
     <Dialog.Root
       open={Boolean(item)}
@@ -166,54 +276,12 @@ export function SnapshotModal({ item, onClose }: { item: FilmstripItem | null; o
         if (!nextOpen) onClose()
       }}
     >
-      {item && v && (
-        <Dialog.Portal>
-          <Dialog.Overlay className="modal-scrim" />
-          <Dialog.Content
-            className="modal"
-            onOpenAutoFocus={(e) => {
-              e.preventDefault()
-              closeBtnRef.current?.focus()
-            }}
-          >
-            <header className="panel-head">
-              <Dialog.Title asChild>
-                <h2 id="snapshot-title">周期详情</h2>
-              </Dialog.Title>
-              <span className="sub mono">{item.cycleId}</span>
-              <div className="right">
-                <button ref={closeBtnRef} type="button" className="icon-btn" onClick={onClose} aria-label="关闭">
-                  <X size={16} aria-hidden="true" />
-                </button>
-              </div>
-            </header>
-            <Dialog.Description className="sr-only">
-              周期 {item.cycleId} 快照详情
-            </Dialog.Description>
-            <div className="panel-body">
-              <CameraFrame
-                src={item.url}
-                alt="周期证据快照"
-                emptyTitle="无快照图像"
-                errorTitle="快照不可用"
-              />
-              <dl className="dl">
-                <dt>判定结果</dt>
-                <dd>
-                  <span className={`tag ${v.tone}`}>{v.word}</span>
-                </dd>
-                <dt>判定原因</dt>
-                <dd>{reasonOf(item.reason) || "—"}</dd>
-                <dt>记录时间</dt>
-                <dd className="mono">{dateTimeOf(item.timestamp)}</dd>
-                <dt>料管颜色</dt>
-                <dd>{pipeText(item.pipeColor)}</dd>
-                <dt>初始标签</dt>
-                <dd>{labelText[item.labelStatus ?? ""] || "—"}</dd>
-              </dl>
-            </div>
-          </Dialog.Content>
-        </Dialog.Portal>
+      {item && (
+        <SnapshotModalBody
+          key={`${item.cycleId}:${item.videoUrl || ""}:${item.url || ""}`}
+          item={item}
+          onClose={onClose}
+        />
       )}
     </Dialog.Root>
   )

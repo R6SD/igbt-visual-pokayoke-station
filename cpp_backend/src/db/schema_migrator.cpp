@@ -130,6 +130,12 @@ void StationDatabase::open_and_initialize() {
             changed_by TEXT NOT NULL,
             optics_json TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS station_evidence_policy (
+            singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
+            updated_at_utc TEXT NOT NULL,
+            changed_by TEXT NOT NULL,
+            policy_json TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS red_rabbit_samples (
             sample_uid TEXT PRIMARY KEY,
             sample_type TEXT NOT NULL CHECK (sample_type IN ('OK_GOLDEN','NG_UNMARKED','NG_PARTIAL','NG_REVERSED','NG_OOD')),

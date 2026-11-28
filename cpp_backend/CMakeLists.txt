@@ -60,6 +60,9 @@ set(IGBT_CORE_SOURCES
     src/red_rabbit.cpp
     src/hal/adam_modbus_dio.cpp
     src/mes/mes_sync_worker.cpp
+    src/evidence/evidence_policy.cpp
+    src/evidence/watermark_renderer.cpp
+    src/evidence/ffmpeg_video_encoder.cpp
     src/http_server.cpp
     src/http/middleware.cpp
     src/http/payload_validators.cpp
@@ -90,6 +93,7 @@ if (WIN32)
     target_link_libraries(igbt_core PUBLIC
         ole32
         dbghelp
+        iphlpapi
     )
 endif()
 

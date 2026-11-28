@@ -6,6 +6,25 @@
 
 namespace igbt {
 
+evidence::WatermarkMetadata LiveCameraEngine::build_watermark_meta_locked(
+    const std::string& cycle_id,
+    const std::string& outcome,
+    const std::string& reason
+) const {
+    evidence::WatermarkMetadata meta;
+    meta.timestamp_local_ms = evidence::format_local_timestamp_ms();
+    meta.lan_ip = network_identity_.resolved_ip;
+    meta.ip_drift = network_identity_.ip_drift_detected;
+    meta.line_name = evidence_policy_.line_name;
+    meta.station_id = evidence_policy_.station_id;
+    meta.operator_id = evidence_policy_.operator_id;
+    meta.cycle_id = cycle_id;
+    meta.lot_id = active_lot_id_;
+    meta.outcome = outcome;
+    meta.reason = reason;
+    return meta;
+}
+
 LiveCameraEngine::AutoCaptureDispatch LiveCameraEngine::evaluate_auto_capture_locked(
     int64_t current_frame_id,
     const cv::Mat& raw_label_crop
@@ -132,7 +151,10 @@ void LiveCameraEngine::record_transition_and_burst_locked(
                 std::move(active_burst_.cycle_id),
                 std::move(active_burst_.reason),
                 active_burst_.trigger_mono,
-                std::move(active_burst_.frames)
+                std::move(active_burst_.frames),
+                std::move(active_burst_.policy),
+                std::move(active_burst_.watermark_meta),
+                active_burst_.input_fps
             });
         }
         active_burst_ = ActiveBurstCapture{};
@@ -140,7 +162,14 @@ void LiveCameraEngine::record_transition_and_burst_locked(
         active_burst_.cycle_id = active_cycle_id.value_or("LIVE_ALARM");
         active_burst_.reason = active_reason.value_or("ALARM");
         active_burst_.trigger_mono = fsm_now;
-        active_burst_.post_frames_remaining = 10;
+        active_burst_.post_frames_remaining = burst_post_frames_;
+        active_burst_.policy = evidence_policy_;
+        active_burst_.watermark_meta = build_watermark_meta_locked(
+            active_burst_.cycle_id,
+            active_outcome,
+            active_burst_.reason
+        );
+        active_burst_.input_fps = burst_input_fps_;
         active_burst_.frames = pre_trigger_ring_.snapshot_ordered();
         if (active_burst_.frames.empty() || active_burst_.frames.back().frame_id != current_frame_id) {
             active_burst_.frames.push_back(BufferedFrame{current_frame_id, capture_ts, frame.clone()});
@@ -156,7 +185,8 @@ void LiveCameraEngine::advance_active_burst_locked(
     bool active_burst_just_started,
     std::vector<BurstDispatchItem>& bursts_to_enqueue
 ) {
-    if (!active_burst_.active || active_burst_just_started || (current_frame_id % 5) != 0) {
+    const int stride = std::max(1, burst_stride_);
+    if (!active_burst_.active || active_burst_just_started || (current_frame_id % stride) != 0) {
         return;
     }
 
@@ -167,7 +197,10 @@ void LiveCameraEngine::advance_active_burst_locked(
             std::move(active_burst_.cycle_id),
             std::move(active_burst_.reason),
             active_burst_.trigger_mono,
-            std::move(active_burst_.frames)
+            std::move(active_burst_.frames),
+            std::move(active_burst_.policy),
+            std::move(active_burst_.watermark_meta),
+            active_burst_.input_fps
         });
         active_burst_ = ActiveBurstCapture{};
     }
@@ -196,7 +229,10 @@ void LiveCameraEngine::publish_hud_and_flush_outputs(
             b.cycle_id,
             b.reason,
             std::move(b.frames),
-            b.trigger_mono
+            b.trigger_mono,
+            std::move(b.policy),
+            std::move(b.watermark_meta),
+            b.input_fps
         );
     }
 
@@ -251,13 +287,49 @@ void LiveCameraEngine::publish_hud_and_flush_outputs(
             last_tracked_crop_ = std::move(raw_crop);
             ++hud_seq_;
             ++crop_seq_;
-            if (!queued_event_id.empty() && queued_needs_evidence && !hud_jpeg_.empty()) {
-                for (auto& item : pending_transitions_) {
+        }
+        if (!queued_event_id.empty() && queued_needs_evidence) {
+            std::vector<uint8_t> watermarked_ev;
+            evidence::StationEvidencePolicy wm_policy;
+            evidence::WatermarkMetadata wm_meta;
+            std::vector<uint8_t> hud_copy;
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                wm_policy = evidence_policy_;
+                hud_copy = hud_jpeg_;
+                for (const auto& item : pending_transitions_) {
                     if (item.event_id == queued_event_id) {
-                        item.evidence_jpeg = hud_jpeg_;
-                        item.frame_bgr.release();
+                        wm_meta = build_watermark_meta_locked(
+                            item.snapshot.value("cycle_id", std::string("")),
+                            item.snapshot.value("outcome", std::string("ALARM")),
+                            item.snapshot.value("result_reason", std::string("ALARM"))
+                        );
                         break;
                     }
+                }
+            }
+            if (wm_policy.watermark_enabled) {
+                cv::Mat ev_mat;
+                if (!hud_copy.empty()) {
+                    ev_mat = cv::imdecode(hud_copy, cv::IMREAD_COLOR);
+                }
+                if (ev_mat.empty() && !frame.empty()) {
+                    ev_mat = frame.clone();
+                }
+                if (!ev_mat.empty()) {
+                    evidence::burn_traceability_watermark(ev_mat, wm_policy, wm_meta);
+                    cv::imencode(".jpg", ev_mat, watermarked_ev, {cv::IMWRITE_JPEG_QUALITY, 90});
+                }
+            }
+            if (watermarked_ev.empty()) {
+                watermarked_ev = std::move(hud_copy);
+            }
+            std::lock_guard<std::mutex> lk(mutex_);
+            for (auto& item : pending_transitions_) {
+                if (item.event_id == queued_event_id && !watermarked_ev.empty()) {
+                    item.evidence_jpeg = std::move(watermarked_ev);
+                    item.frame_bgr.release();
+                    break;
                 }
             }
         }
@@ -265,15 +337,40 @@ void LiveCameraEngine::publish_hud_and_flush_outputs(
     } catch (...) {
         std::vector<uint8_t> fb_bytes;
         cv::imencode(".jpg", frame, fb_bytes, {cv::IMWRITE_JPEG_QUALITY, 80});
+        std::vector<uint8_t> watermarked_fb;
+        if (!queued_event_id.empty() && queued_needs_evidence && !frame.empty()) {
+            evidence::StationEvidencePolicy wm_policy;
+            evidence::WatermarkMetadata wm_meta;
+            {
+                std::lock_guard<std::mutex> lk(mutex_);
+                wm_policy = evidence_policy_;
+                for (const auto& item : pending_transitions_) {
+                    if (item.event_id == queued_event_id) {
+                        wm_meta = build_watermark_meta_locked(
+                            item.snapshot.value("cycle_id", std::string("")),
+                            item.snapshot.value("outcome", std::string("ALARM")),
+                            item.snapshot.value("result_reason", std::string("ALARM"))
+                        );
+                        break;
+                    }
+                }
+            }
+            if (wm_policy.watermark_enabled) {
+                cv::Mat ev_mat = frame.clone();
+                evidence::burn_traceability_watermark(ev_mat, wm_policy, wm_meta);
+                cv::imencode(".jpg", ev_mat, watermarked_fb, {cv::IMWRITE_JPEG_QUALITY, 85});
+            }
+        }
         {
             std::lock_guard<std::mutex> lk(mutex_);
             if (!fb_bytes.empty()) {
                 hud_jpeg_ = std::move(fb_bytes);
                 ++hud_seq_;
                 if (!queued_event_id.empty() && queued_needs_evidence) {
+                    const auto& chosen = !watermarked_fb.empty() ? watermarked_fb : hud_jpeg_;
                     for (auto& item : pending_transitions_) {
                         if (item.event_id == queued_event_id) {
-                            item.evidence_jpeg = hud_jpeg_;
+                            item.evidence_jpeg = chosen;
                             item.frame_bgr.release();
                             break;
                         }

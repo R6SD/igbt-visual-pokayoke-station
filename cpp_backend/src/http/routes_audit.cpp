@@ -1,7 +1,10 @@
 #include "http_internal.hpp"
 
+#include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <string>
 #include <vector>
@@ -173,12 +176,113 @@ void StationHttpServer::register_audit_routes() {
 
     svr_.Get("/api/evidence/:evidence_id/file", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
         const auto ev_file = db_.get_evidence_file(req.path_params.at("evidence_id"));
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(ev_file.file_path, ec)) {
+            throw DatabaseHttpError(404, "EVIDENCE_NOT_FOUND");
+        }
+        const uint64_t file_size = std::filesystem::file_size(ev_file.file_path, ec);
+        if (ec) {
+            throw DatabaseHttpError(404, "EVIDENCE_NOT_FOUND");
+        }
+
+        res.set_header("Cache-Control", "no-store");
+        res.set_header("Accept-Ranges", "bytes");
+
+        if (req.has_header("Range")) {
+            const std::string range_hdr = req.get_header_value("Range");
+            const auto send_416 = [&]() {
+                res.status = 416;
+                res.set_header("Content-Range", "bytes */" + std::to_string(file_size));
+                res.set_content("", "text/plain");
+            };
+
+            auto trim_str = [](std::string s) {
+                while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
+                while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+                return s;
+            };
+            std::string trimmed = trim_str(range_hdr);
+            std::string prefix = trimmed.size() >= 6 ? trimmed.substr(0, 6) : "";
+            for (char& ch : prefix) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (prefix != "bytes=" || file_size == 0) {
+                send_416();
+                return;
+            }
+            std::string spec = trimmed.substr(6);
+            const auto comma_pos = spec.find(',');
+            if (comma_pos != std::string::npos) {
+                spec.resize(comma_pos);
+            }
+            spec = trim_str(spec);
+            const auto dash_pos = spec.find('-');
+            if (dash_pos == std::string::npos) {
+                send_416();
+                return;
+            }
+            const std::string start_str = trim_str(spec.substr(0, dash_pos));
+            const std::string end_str = trim_str(spec.substr(dash_pos + 1));
+            if (start_str.empty() && end_str.empty()) {
+                send_416();
+                return;
+            }
+
+            uint64_t start = 0;
+            uint64_t end = file_size - 1;
+            try {
+                if (start_str.empty()) {
+                    const uint64_t suffix = std::stoull(end_str);
+                    if (suffix == 0) {
+                        send_416();
+                        return;
+                    }
+                    start = (suffix >= file_size) ? 0 : (file_size - suffix);
+                    end = file_size - 1;
+                } else {
+                    start = std::stoull(start_str);
+                    if (start >= file_size) {
+                        send_416();
+                        return;
+                    }
+                    if (!end_str.empty()) {
+                        end = std::stoull(end_str);
+                        if (end < start) {
+                            send_416();
+                            return;
+                        }
+                        end = std::min<uint64_t>(end, file_size - 1);
+                    } else {
+                        end = file_size - 1;
+                    }
+                }
+            } catch (...) {
+                send_416();
+                return;
+            }
+
+            const uint64_t len = end - start + 1;
+            std::ifstream ifs(ev_file.file_path, std::ios::binary);
+            if (!ifs) {
+                throw DatabaseHttpError(404, "EVIDENCE_NOT_FOUND");
+            }
+            ifs.seekg(static_cast<std::streamoff>(start));
+            std::string body(static_cast<std::size_t>(len), '\0');
+            if (len > 0 && !ifs.read(body.data(), static_cast<std::streamsize>(len))) {
+                throw DatabaseHttpError(500, "EVIDENCE_READ_FAILED");
+            }
+            res.status = 206;
+            res.set_header(
+                "Content-Range",
+                "bytes " + std::to_string(start) + "-" + std::to_string(end) + "/" + std::to_string(file_size)
+            );
+            res.set_content(std::move(body), ev_file.mime_type);
+            return;
+        }
+
         std::vector<uint8_t> bytes;
         if (!read_file_bytes(ev_file.file_path, bytes)) {
             throw DatabaseHttpError(404, "EVIDENCE_NOT_FOUND");
         }
         res.status = 200;
-        res.set_header("Cache-Control", "no-store");
         res.set_content(reinterpret_cast<const char*>(bytes.data()), bytes.size(), ev_file.mime_type);
     }));
 

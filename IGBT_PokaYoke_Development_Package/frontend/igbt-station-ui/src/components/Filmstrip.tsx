@@ -6,6 +6,10 @@ export interface FilmstripItem {
   kind?: string
   outcome: string
   url?: string
+  videoUrl?: string
+  videoCodec?: string
+  videoFps?: number
+  videoSizeBytes?: number
   timestamp: string
   labelStatus?: string
   pipeColor?: string
@@ -45,7 +49,10 @@ export function Filmstrip({ items, selectedId, onSelect }: FilmstripProps) {
                 </div>
                 <div className="info">
                   <b>{item.cycleId}</b>
-                  <span>{v.word}</span>
+                  <span>
+                    {v.word}
+                    {item.videoUrl ? " · 视频" : ""}
+                  </span>
                 </div>
               </button>
             )

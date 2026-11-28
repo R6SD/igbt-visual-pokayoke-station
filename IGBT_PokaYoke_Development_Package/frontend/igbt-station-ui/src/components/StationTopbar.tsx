@@ -28,6 +28,7 @@ export function StationTopbar({
   modelsCount,
   totalCount,
   refreshing,
+  state,
   loginTriggerRef,
   engineerEntryFocusRef,
   onToggleTheme,
@@ -52,6 +53,7 @@ export function StationTopbar({
   modelsCount: number
   totalCount: number
   refreshing: boolean
+  state?: Data
   loginTriggerRef: RefObject<HTMLButtonElement | null>
   engineerEntryFocusRef: RefObject<HTMLButtonElement | null>
   onToggleTheme: () => void
@@ -62,6 +64,13 @@ export function StationTopbar({
   onRefresh: () => void
   onExitEngineer: () => void
 }) {
+  const identity = state?.station_identity as Data | undefined
+  const identityText = identity
+    ? `${String(identity.line_name || "一线")} · ${String(identity.station_id || "ST-01")}${
+        identity.resolved_ip ? ` · ${String(identity.resolved_ip)}` : ""
+      }`
+    : ""
+
   if (role === "operator") {
     return (
       <header className="topbar operator-topbar">
@@ -70,6 +79,18 @@ export function StationTopbar({
           <h1>晶界智检</h1>
         </div>
         <div className="spacer" />
+        {identityText && (
+          <span
+            className={`tag mono ${identity?.ip_drift_detected ? "bad" : "plain"}`}
+            title={
+              identity?.resolved_adapter_name
+                ? `${String(identity.resolved_adapter_name)} (${String(identity.resolved_mac || "")})`
+                : "工位网络身份"
+            }
+          >
+            {identityText}
+          </span>
+        )}
         <div className="meta" title="Red Rabbit 换班挑战状态">
           {rrState === "PROD_READY" ? (
             <ShieldCheck size={16} aria-hidden="true" />
@@ -147,6 +168,18 @@ export function StationTopbar({
 
       <div className="spacer" />
 
+      {identityText && (
+        <span
+          className={`tag mono ${identity?.ip_drift_detected ? "bad" : "plain"}`}
+          title={
+            identity?.resolved_adapter_name
+              ? `${String(identity.resolved_adapter_name)} (${String(identity.resolved_mac || "")})`
+              : "工位网络身份"
+          }
+        >
+          {identityText}
+        </span>
+      )}
       <span className="tag plain mono">C++20 · 720P 25FPS</span>
       <button
         type="button"
@@ -206,6 +239,7 @@ export function StationTopbar({
 }
 
 export function StationStatusBanners({ error, state }: { error: string; state: Data }) {
+  const identity = state.station_identity as Data | undefined
   return (
     <>
       {error && (
@@ -213,6 +247,17 @@ export function StationStatusBanners({ error, state }: { error: string; state: D
           <AlertTriangle size={16} aria-hidden="true" />
           <span>工位服务离线闭锁</span>
           <code>{error}</code>
+        </div>
+      )}
+
+      {!error && identity?.ip_drift_detected && (
+        <div className="banner studio-banner" role="alert">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <span>
+            工位局域网 IP 漂移告警：预期固定 IP {String(identity.expected_fixed_ip || "—")}，当前识别为{" "}
+            {String(identity.resolved_ip || "127.0.0.1")}
+          </span>
+          <code>IP_DRIFT_DETECTED</code>
         </div>
       )}
 

@@ -4,6 +4,7 @@ import { api } from "@/api/stationClient"
 import tubeBlueImg from "@/assets/showcase/tube-blue.jpg"
 import tubeYellowImg from "@/assets/showcase/tube-yellow.jpg"
 import { Input } from "@/components/ui/input"
+import { EvidencePolicyCard } from "@/features/settings/EvidencePolicyCard"
 import { dateTimeOf, type Data } from "@/lib/station"
 import {
   DEFAULT_CAMERA_HEIGHT,
@@ -422,6 +423,8 @@ export function SettingsSubView({
                 保存配置
               </button>
             </section>
+
+            <EvidencePolicyCard token={token} flash={flash} onSaved={onSaved} />
 
             <details className="inspector-group">
               <summary>

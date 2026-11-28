@@ -27,6 +27,111 @@ export interface AutoCaptureState {
   captured_count: number
 }
 
+export interface NetworkAdapterInfo {
+  name: string
+  description: string
+  mac: string
+  ipv4: string
+  has_gateway: boolean
+  is_private_lan: boolean
+  is_virtual: boolean
+}
+
+export interface NetworkIdentitySnapshot {
+  adapters: NetworkAdapterInfo[]
+  resolved_ip: string
+  resolved_mac: string
+  resolved_adapter_name: string
+  ip_drift_detected: boolean
+  expected_fixed_ip: string
+  enforce_fixed_ip: boolean
+}
+
+export type VideoContainer = "fmp4" | "mp4" | "mkv"
+export type VideoCodec = "auto_h264" | "h264_hw" | "h264_x264" | "h265" | "av1" | "mjpeg"
+export type VideoFps = 5 | 15 | 25 | 30
+export type RateControlMode = "crf" | "vbr" | "cbr"
+
+export interface StationEvidencePolicy {
+  line_name: string
+  station_id: string
+  operator_id: string
+  bound_adapter_mac: string
+  enforce_fixed_ip: boolean
+  expected_fixed_ip: string
+  watermark_enabled: boolean
+  wm_show_timestamp: boolean
+  wm_show_lan_ip: boolean
+  wm_show_line_station: boolean
+  wm_show_operator_id: boolean
+  wm_show_cycle_lot: boolean
+  wm_show_reason: boolean
+  retain_raw_frames: boolean
+  video_enabled: boolean
+  video_container: VideoContainer
+  video_codec: VideoCodec
+  video_fps: VideoFps
+  rate_control_mode: RateControlMode
+  crf: number
+  target_bitrate_kbps: number
+  max_bitrate_kbps: number
+  disable_audio: true
+}
+
+export interface FfmpegCapabilities {
+  available: boolean
+  executable_path: string
+  version_line: string
+  encoders: string[]
+}
+
+export const defaultEvidencePolicy: StationEvidencePolicy = {
+  line_name: "一线",
+  station_id: "ST-01",
+  operator_id: "OP_STATION_01",
+  bound_adapter_mac: "",
+  enforce_fixed_ip: false,
+  expected_fixed_ip: "",
+  watermark_enabled: true,
+  wm_show_timestamp: true,
+  wm_show_lan_ip: true,
+  wm_show_line_station: true,
+  wm_show_operator_id: true,
+  wm_show_cycle_lot: true,
+  wm_show_reason: true,
+  retain_raw_frames: true,
+  video_enabled: true,
+  video_container: "fmp4",
+  video_codec: "auto_h264",
+  video_fps: 5,
+  rate_control_mode: "crf",
+  crf: 23,
+  target_bitrate_kbps: 600,
+  max_bitrate_kbps: 1200,
+  disable_audio: true,
+}
+
+export const lineNamePresets = ["一线", "二线", "三线"] as const
+export const videoFpsOptions: VideoFps[] = [5, 15, 25, 30]
+export const videoContainerOptions: { id: VideoContainer; label: string }[] = [
+  { id: "fmp4", label: "fMP4 (推荐防断电)" },
+  { id: "mp4", label: "标准 MP4" },
+  { id: "mkv", label: "MKV" },
+]
+export const videoCodecOptions: { id: VideoCodec; label: string }[] = [
+  { id: "auto_h264", label: "自动优先 H.264 硬件加速" },
+  { id: "h264_hw", label: "H.264 硬件编码 (MF / QSV / NVENC / AMF)" },
+  { id: "h264_x264", label: "H.264 软件编码 (libx264)" },
+  { id: "h265", label: "H.265 / HEVC (高压缩比)" },
+  { id: "av1", label: "AV1 (libsvtav1)" },
+  { id: "mjpeg", label: "Motion JPEG (超低 CPU)" },
+]
+export const rateControlOptions: { id: RateControlMode; label: string }[] = [
+  { id: "crf", label: "CRF 恒定画质" },
+  { id: "vbr", label: "VBR 动态码率" },
+  { id: "cbr", label: "CBR 恒定码率" },
+]
+
 export interface ConfirmDialogState {
   title: string
   description: string

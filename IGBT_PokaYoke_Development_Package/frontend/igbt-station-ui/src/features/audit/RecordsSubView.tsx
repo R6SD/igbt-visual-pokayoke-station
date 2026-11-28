@@ -115,7 +115,12 @@ export function RecordsSubView({
               <tbody>
                 {filteredCycles.length ? (
                   filteredCycles.map((row) => {
-                    const matched = evidence.find((e) => e.cycle_id === row.cycle_id)
+                    const imageEv = evidence.find((e) => e.cycle_id === row.cycle_id && e.kind !== "anomaly_video")
+                    const videoEv = evidence.find((e) => e.cycle_id === row.cycle_id && e.kind === "anomaly_video")
+                    const vMeta =
+                      videoEv?.metadata && typeof videoEv.metadata === "object"
+                        ? (videoEv.metadata as Data)
+                        : null
                     const rowTip = `${pipeText(row.pipe_color)} · ${dateTimeOf(row.updated_at_utc)} · ${reasonOf(row.result_reason) || "—"}`
                     return (
                       <tr
@@ -126,7 +131,10 @@ export function RecordsSubView({
                       >
                         <td className="mono">{row.cycle_id}</td>
                         <td>
-                          <OutcomeTag value={row.final_outcome} />
+                          <div className="row-actions">
+                            <OutcomeTag value={row.final_outcome} />
+                            {videoEv?.url && <span className="tag plain">视频</span>}
+                          </div>
                         </td>
                         <td>
                           <div className="row-actions">
@@ -139,16 +147,21 @@ export function RecordsSubView({
                                   id: row.cycle_id,
                                   cycleId: row.cycle_id,
                                   outcome: row.final_outcome || "WAITING",
-                                  url: matched?.url,
+                                  url: imageEv?.url,
+                                  videoUrl: videoEv?.url,
+                                  videoCodec: typeof vMeta?.video_codec === "string" ? vMeta.video_codec : undefined,
+                                  videoFps: typeof vMeta?.video_fps === "number" ? vMeta.video_fps : undefined,
+                                  videoSizeBytes:
+                                    typeof vMeta?.size_bytes === "number" ? vMeta.size_bytes : undefined,
                                   timestamp: row.updated_at_utc || row.created_at_utc || "",
-                                  kind: matched?.kind,
+                                  kind: imageEv?.kind || videoEv?.kind,
                                   pipeColor: row.pipe_color,
                                   labelStatus: row.initial_label,
                                   reason: row.result_reason,
                                 })
                               }}
                             >
-                              查看
+                              {videoEv?.url ? "查看/视频" : "查看"}
                             </button>
                             <button
                               type="button"

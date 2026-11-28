@@ -1,4 +1,5 @@
 #include "sqlite_helpers.hpp"
+#include <igbt/evidence/evidence_policy.hpp>
 
 #include <algorithm>
 #include <array>
@@ -428,6 +429,79 @@ json StationDatabase::save_camera_optics(const json& payload, const std::string&
         bind_text(upd.get(), 3, dumped);
         if (sqlite3_step(upd.get()) != SQLITE_DONE) {
             throw std::runtime_error(std::string("Failed to save camera_optics: ") + sqlite3_errmsg(db_));
+        }
+    }
+    tx.commit();
+
+    json out = clean_json;
+    out["updated_at_utc"] = now;
+    out["changed_by"] = clean_actor;
+    return out;
+}
+
+json StationDatabase::get_evidence_policy() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    StmtGuard stmt(
+        db_,
+        "SELECT updated_at_utc, changed_by, policy_json FROM station_evidence_policy WHERE singleton_id=1;"
+    );
+    evidence::StationEvidencePolicy cfg{};
+    std::string updated;
+    std::string actor;
+    if (sqlite3_step(stmt.get()) == SQLITE_ROW) {
+        updated = col_text(stmt.get(), 0);
+        actor = col_text(stmt.get(), 1);
+        const json parsed = json::parse(col_text(stmt.get(), 2), nullptr, false);
+        if (!parsed.is_discarded()) {
+            cfg = evidence::evidence_policy_from_json(parsed, cfg);
+        }
+    }
+    json out = evidence::evidence_policy_to_json(cfg);
+    out["updated_at_utc"] = updated.empty() ? json(nullptr) : json(updated);
+    out["changed_by"] = actor.empty() ? json(nullptr) : json(actor);
+    return out;
+}
+
+json StationDatabase::save_evidence_policy(const json& payload, const std::string& actor) {
+    const std::string now = utc_now_iso();
+    const std::string clean_actor = actor.empty() ? "engineer" : actor;
+
+    evidence::StationEvidencePolicy current{};
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        StmtGuard cur_stmt(db_, "SELECT policy_json FROM station_evidence_policy WHERE singleton_id=1;");
+        if (sqlite3_step(cur_stmt.get()) == SQLITE_ROW) {
+            const json parsed = json::parse(col_text(cur_stmt.get(), 0), nullptr, false);
+            if (!parsed.is_discarded()) {
+                current = evidence::evidence_policy_from_json(parsed, current);
+            }
+        }
+    }
+
+    evidence::StationEvidencePolicy merged{};
+    try {
+        merged = evidence::validate_evidence_policy_patch(payload, current);
+    } catch (const std::invalid_argument& ex) {
+        throw DatabaseHttpError(422, ex.what());
+    }
+
+    if (merged.enforce_fixed_ip && merged.expected_fixed_ip.empty()) {
+        const auto net = evidence::resolve_network_identity(merged);
+        merged.expected_fixed_ip = net.resolved_ip;
+    }
+
+    const json clean_json = evidence::evidence_policy_to_json(merged);
+    const std::string dumped = clean_json.dump();
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    TransactionGuard tx(db_);
+    {
+        StmtGuard upd(db_, "INSERT OR REPLACE INTO station_evidence_policy VALUES(1,?,?,?);");
+        bind_text(upd.get(), 1, now);
+        bind_text(upd.get(), 2, clean_actor);
+        bind_text(upd.get(), 3, dumped);
+        if (sqlite3_step(upd.get()) != SQLITE_DONE) {
+            throw std::runtime_error(std::string("Failed to save station_evidence_policy: ") + sqlite3_errmsg(db_));
         }
     }
     tx.commit();

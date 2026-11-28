@@ -56,6 +56,7 @@ LiveCameraEngine::LiveCameraEngine(
       camera_device_id_("CAM_STATION_01"),
       fsm_(vision_internal::live_fsm_config()),
       contact_tracker_(2, 2) {
+    network_identity_ = evidence::resolve_network_identity(evidence_policy_);
     const auto zh = explain_reason_zh(std::string("WAITING_FOR_PART"), "WAITING");
     state_ = json{
         {"mode", "shadow"},
@@ -106,7 +107,21 @@ LiveCameraEngine::LiveCameraEngine(
         {"c_timer_ms", 0},
         {"cycle_id", nullptr},
         {"pipe_color", nullptr},
-        {"operator_anon_id", "OP_STATION_01"},
+        {"operator_anon_id", evidence_policy_.operator_id},
+        {"station_identity", json{
+            {"line_name", evidence_policy_.line_name},
+            {"station_id", evidence_policy_.station_id},
+            {"operator_id", evidence_policy_.operator_id},
+            {"resolved_ip", network_identity_.resolved_ip},
+            {"resolved_mac", network_identity_.resolved_mac},
+            {"resolved_adapter_name", network_identity_.resolved_adapter_name},
+            {"bound_adapter_mac", evidence_policy_.bound_adapter_mac},
+            {"enforce_fixed_ip", network_identity_.enforce_fixed_ip},
+            {"expected_fixed_ip", network_identity_.expected_fixed_ip},
+            {"ip_drift_detected", network_identity_.ip_drift_detected},
+            {"active_lot_id", nullptr}
+        }},
+        {"evidence_policy", evidence::evidence_policy_to_json(evidence_policy_)},
         {"frame_id", 0},
         {"capture_monotonic_s", 0.0},
         {"model_version", kHeuristicModelVersion},
@@ -290,12 +305,13 @@ json LiveCameraEngine::trigger_new_cycle(const std::string& pipe_color) {
     ev.cycle_id = cid;
     ev.capture_monotonic_s = now;
     ev.pipe_color = pipe_color;
-    ev.operator_anon_id = "OP_STATION_01";
+    ev.operator_anon_id = evidence_policy_.operator_id;
     fsm_.process(ev, now);
 
     const auto zh = explain_reason_zh(std::string("AUTHORIZED_RESET"), "WAITING");
     state_["cycle_id"] = cid;
     state_["pipe_color"] = pipe_color;
+    state_["operator_anon_id"] = evidence_policy_.operator_id;
     state_["fsm_state"] = "WAIT_PART";
     state_["outcome"] = "WAITING";
     state_["result_reason"] = "AUTHORIZED_RESET";

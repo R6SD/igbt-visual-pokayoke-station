@@ -1,4 +1,6 @@
 #include "http_internal.hpp"
+#include <igbt/evidence/evidence_policy.hpp>
+#include <igbt/evidence/ffmpeg_video_encoder.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -26,6 +28,39 @@ void StationHttpServer::wire_camera_callbacks() {
             saved_optics.value("calibrated", false)
         );
     }
+    {
+        const auto policy = evidence::evidence_policy_from_json(db_.get_evidence_policy());
+        const auto net_snapshot = evidence::resolve_network_identity(policy);
+        camera_.set_evidence_policy(policy, net_snapshot);
+        if (const auto lot = db_.mes_get_active_lot(); lot.has_value()) {
+            camera_.set_active_lot_id(lot->value("lot_id", std::string("")));
+        }
+    }
+    camera_.set_video_archived_callback(
+        [this](const std::string& cycle_id,
+               const std::string& relpath,
+               const std::string& mime_type,
+               const std::string& sha256_hex_str,
+               int frame_count,
+               const json& meta) {
+            try {
+                (void)db_.register_burst_video_evidence(
+                    cycle_id,
+                    relpath,
+                    mime_type,
+                    sha256_hex_str,
+                    frame_count,
+                    meta
+                );
+            } catch (const std::exception& exc) {
+                std::fprintf(
+                    stderr,
+                    "[StationHttpServer] Failed to register burst video evidence: %s\n",
+                    exc.what()
+                );
+            }
+        }
+    );
     camera_.set_optics_persist_callback([this](const CameraOpticsConfig& cfg) {
         try {
             db_.save_camera_optics(camera_optics_to_json(cfg), "auto-anti-glare");
@@ -205,6 +240,12 @@ json StationHttpServer::build_current_state_response() {
     const DioHealthStatus dio = interlock_ ? interlock_->health_status() : DioHealthStatus{};
     const json dio_json = dio_health_to_json(dio);
     const json mes = mes_worker_ ? mes_worker_->status_json() : json::object();
+    if (mes.contains("active_lot") && mes["active_lot"].is_object()) {
+        camera_.set_active_lot_id(mes["active_lot"].value("lot_id", std::string("")));
+    } else {
+        camera_.set_active_lot_id("");
+    }
+    const json cam_policy_state = camera_.get_state_json();
     const bool mes_enabled = mes.value("enabled", false);
     const bool mes_blocking = mes_enabled && mes.value("blocking", false);
     const bool mes_recall_locked = mes_enabled && mes.value("recall_locked", false);
@@ -232,6 +273,15 @@ json StationHttpServer::build_current_state_response() {
         st["mes_offline_locked"] = mes_offline_locked;
         st["mes_block_reason"] = mes_block_reason;
         st["mes_pipe_color_mismatch"] = pipe_mismatch;
+        if (cam_policy_state.contains("station_identity") && cam_policy_state["station_identity"].is_object()) {
+            st["station_identity"] = cam_policy_state["station_identity"];
+        }
+        if (cam_policy_state.contains("evidence_policy") && cam_policy_state["evidence_policy"].is_object()) {
+            st["evidence_policy"] = cam_policy_state["evidence_policy"];
+        }
+        if (cam_policy_state.contains("operator_anon_id") && cam_policy_state["operator_anon_id"].is_string()) {
+            st["operator_anon_id"] = cam_policy_state["operator_anon_id"];
+        }
 
         if (override_pass) {
             if (dio.fault_locked) {
@@ -345,6 +395,9 @@ void StationHttpServer::register_station_routes() {
             {"db_pragmas", db_.pragma_diagnostics()},
             {"hardware_3a", cam_state.value("hardware_3a", json::object())},
             {"camera_optics", camera_.get_camera_optics_json()},
+            {"station_identity", cam_state.value("station_identity", json::object())},
+            {"evidence_policy", cam_state.value("evidence_policy", json::object())},
+            {"ffmpeg", evidence::probe_ffmpeg_capabilities(false).to_json()},
             {"red_rabbit", red_rabbit_.status_json()},
             {"hal_dio", dio_health_to_json(dio)},
             {"mes", mes_worker_ ? mes_worker_->status_json() : json::object()},
@@ -390,11 +443,22 @@ void StationHttpServer::register_station_routes() {
 
     svr_.Post("/api/camera/capture", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
         auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
-        auto snap = camera_.get_atomic_capture(std::nullopt, true);
-        if (!snap.has_frame() || snap.frame_jpeg.empty()) {
+        auto snap = camera_.get_atomic_capture(std::nullopt, false);
+        if (!snap.has_frame() || snap.frame_bgr.empty()) {
             throw DatabaseHttpError(503, "当前未获取到实时摄像头画面");
         }
-        send_json(res, 200, db_.save_manual_capture(snap.frame_jpeg, snap.state, LiveCameraEngine::generate_live_cycle_id()));
+        const std::string cid = LiveCameraEngine::generate_live_cycle_id();
+        auto jpg_bytes = camera_.encode_watermarked_jpeg(
+            snap.frame_bgr,
+            cid,
+            snap.state.value("outcome", std::string("MANUAL")),
+            snap.state.value("result_reason", std::string("MANUAL_CAPTURE")),
+            92
+        );
+        if (jpg_bytes.empty()) {
+            throw DatabaseHttpError(500, "MANUAL_CAPTURE_ENCODE_FAILED");
+        }
+        send_json(res, 200, db_.save_manual_capture(jpg_bytes, snap.state, cid));
     }));
 
     svr_.Post("/api/camera/auxiliary_rois", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
@@ -520,6 +584,41 @@ void StationHttpServer::register_station_routes() {
         const json ds_stats = training_.storage_stats();
         const std::string active_ver = camera_.get_state_json().value("model_version", "");
         send_json(res, 200, db_.storage_overview(ds_stats, active_ver));
+    }));
+
+    svr_.Get("/api/system/network", wrap_handler([this](const httplib::Request&, httplib::Response& res) {
+        camera_.refresh_network_identity();
+        const json status = camera_.get_evidence_policy_status_json();
+        const json cam_state = camera_.get_state_json();
+        send_json(res, 200, json{
+            {"network", status.value("network", json::object())},
+            {"station_identity", cam_state.value("station_identity", json::object())},
+            {"ffmpeg", evidence::probe_ffmpeg_capabilities(false).to_json()}
+        });
+    }));
+
+    svr_.Get("/api/evidence/policy", wrap_handler([this](const httplib::Request&, httplib::Response& res) {
+        const json policy_json = db_.get_evidence_policy();
+        const auto policy = evidence::evidence_policy_from_json(policy_json);
+        const auto net = evidence::resolve_network_identity(policy);
+        send_json(res, 200, json{
+            {"policy", policy_json},
+            {"network", net.to_json()},
+            {"ffmpeg", evidence::probe_ffmpeg_capabilities(false).to_json()}
+        });
+    }));
+
+    svr_.Put("/api/evidence/policy", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        const std::string actor = auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
+        const json saved = db_.save_evidence_policy(parse_json_body_or_throw(req), actor);
+        const auto policy = evidence::evidence_policy_from_json(saved);
+        const auto net = evidence::resolve_network_identity(policy);
+        camera_.set_evidence_policy(policy, net);
+        send_json(res, 200, json{
+            {"policy", saved},
+            {"network", net.to_json()},
+            {"ffmpeg", evidence::probe_ffmpeg_capabilities(false).to_json()}
+        });
     }));
 }
 
