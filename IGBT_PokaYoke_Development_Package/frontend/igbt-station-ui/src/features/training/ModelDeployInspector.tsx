@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { AlertTriangle, Copy, Play, Upload } from "lucide-react"
 import { api } from "@/api/stationClient"
 import { Input } from "@/components/ui/input"
@@ -27,12 +27,13 @@ export function ModelDeployInspector({
   const [inputSize, setInputSize] = useState("96")
   const [batchSize, setBatchSize] = useState("8")
   const [lr, setLr] = useState("0.0025")
-  const [resumeFromLatest, setResumeFromLatest] = useState(true)
+  const [resumeFromLatest, setResumeFromLatest] = useState(false)
   const [useAugmentation, setUseAugmentation] = useState(true)
   const [trainFormError, setTrainFormError] = useState("")
   const [starting, setStarting] = useState(false)
 
   const [onnxFile, setOnnxFile] = useState<File | null>(null)
+  const onnxInputRef = useRef<HTMLInputElement | null>(null)
   const [onnxInputHeight, setOnnxInputHeight] = useState("")
   const [importingOnnx, setImportingOnnx] = useState(false)
 
@@ -131,6 +132,7 @@ export function ModelDeployInspector({
         token
       )
       setOnnxFile(null)
+      if (onnxInputRef.current) onnxInputRef.current.value = ""
       flash(`已导入并加载 ${res.model_version || "ONNX 模型"}`)
       await onSaved()
     } catch (err) {
@@ -363,6 +365,7 @@ export function ModelDeployInspector({
                 <label htmlFor="onnx-import-file">权重文件</label>
                 <Input
                   id="onnx-import-file"
+                  ref={onnxInputRef}
                   type="file"
                   accept=".onnx,application/octet-stream"
                   onChange={(e) => setOnnxFile(e.target.files?.[0] || null)}

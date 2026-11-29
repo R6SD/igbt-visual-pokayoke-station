@@ -1,19 +1,18 @@
-import { X } from "lucide-react"
+import { LazyMotion, domAnimation } from "motion/react"
+import { Toaster } from "sonner"
 import { EngineerAuthModal } from "@/components/EngineerAuthModal"
+import { EngineerNavRail } from "@/components/EngineerNavRail"
 import { OperatorView } from "@/components/OperatorView"
 import { ShowcasePage } from "@/components/ShowcasePage"
 import { ConfirmModal, SnapshotModal } from "@/components/StationModals"
-import {
-  StationStatusBanners,
-  StationStatusbar,
-  StationTopbar,
-} from "@/components/StationTopbar"
+import { StationStatusbar, StationTopbar } from "@/components/StationTopbar"
+import { AuditHubView } from "@/features/audit/AuditHubView"
 import { MesRecallOverlay } from "@/features/audit/MesRecallOverlay"
-import { RecordsSettingsStep } from "@/features/audit/RecordsSettingsStep"
 import type { MesStatus } from "@/features/audit/types"
 import { LiveStudioWorkspace } from "@/features/monitor/LiveStudioWorkspace"
 import { RedRabbitOverlay } from "@/features/red-rabbit/RedRabbitOverlay"
-import { TrainDeployStep } from "@/features/training/TrainDeployStep"
+import { SystemSettingsView } from "@/features/settings/SystemSettingsView"
+import { AiStudioView } from "@/features/training/AiStudioView"
 import { useStationController } from "@/hooks/useStationController"
 
 function App() {
@@ -32,8 +31,14 @@ function App() {
     )
   }
 
+  const rrBypassed = Boolean(c.redRabbit?.bypassed_in_debug) && c.rrState !== "CHALLENGE_HARD_LOCK"
+  const rrBlocking = !rrBypassed && (c.rrState === "CHALLENGE_REQUIRED" || c.rrState === "CHALLENGE_HARD_LOCK")
+  const mesRecallBlocking = Boolean(c.state.mes?.enabled && c.state.mes?.recall_locked)
+  const backgroundStreamPaused = rrBlocking || c.rrAuditOpen || mesRecallBlocking
+
   return (
-    <div className={`shell ${c.role === "operator" ? "operator-shell" : "studio-shell"}`}>
+    <LazyMotion features={domAnimation}>
+      <div className={`shell ${c.role === "operator" ? "operator-shell" : "studio-shell"}`}>
       <StationTopbar
         role={c.role}
         connected={c.connected}
@@ -42,150 +47,181 @@ function App() {
         rrState={c.rrState}
         rrBadgeTone={c.rrBadgeTone}
         rrBadgeLabel={c.rrBadgeLabel}
-        step={c.step}
-        datasetTotalSamples={Number(c.datasetSummary.total_samples || 0)}
-        isTraining={c.isTraining}
-        trainingProgressPct={Number(c.trainingStatus.progress_pct || 0)}
-        modelsCount={c.models.length}
-        totalCount={c.totalCount}
+        error={c.error}
         refreshing={c.refreshing}
         state={c.state}
         loginTriggerRef={c.loginTriggerRef}
-        engineerEntryFocusRef={c.engineerEntryFocusRef}
         onToggleTheme={() => c.setTheme((cur) => (cur === "light" ? "dark" : "light"))}
         onOpenAuthModal={() => c.setAuthModalOpen(true)}
-        onSelectStep={c.setStep}
         onOpenRrAudit={() => c.setRrAuditOpen(true)}
-        onOpenShowcase={() => {
-          c.setShowShowcase(true)
-          window.history.replaceState(null, "", "/?showcase=1")
-        }}
         onRefresh={() => {
           void c.refresh(true)
-          if (c.step === "records_settings" && c.step4Tab === "storage") {
+          if (c.activeModule === "audit" && c.auditTab === "storage") {
             void c.loadStorageOverview()
           }
         }}
-        onExitEngineer={() => c.lockEngineerSession("已返回作业员视图")}
+        onExitEngineer={() => c.lockEngineerSession("已锁定后台，返回普通监看")}
       />
-
-      <StationStatusBanners error={c.error} state={c.state} />
 
       {c.role === "operator" ? (
         <main className="content content-op">
           <OperatorView
             state={c.state}
             evidence={c.evidence}
-            totalCount={c.totalCount}
-            passCount={c.passCount}
-            alarmCount={c.alarmCount}
-            avgTaktTime={c.avgTakt}
-            statsScope={c.statsScope}
             shutterKey={c.captureShutterSeq}
-            onManualTrigger={() => void c.captureLiveFrame()}
+            streamPaused={backgroundStreamPaused}
             onResetAlarm={() => void c.simulateScenario("reset")}
           />
         </main>
       ) : (
         <>
-          <main className="studio-workspace">
-            {(c.step === "monitor" || c.step === "collect") && (
-              <LiveStudioWorkspace
-                mode={c.step}
-                state={c.state}
-                config={c.config}
-                evidence={c.evidence}
-                cycles={c.cycles}
-                datasetSummary={c.datasetSummary}
-                token={c.adminToken}
-                simulating={c.simulating}
-                mirrorHorizontal={c.mirrorHorizontal}
-                togglingMirror={c.togglingMirror}
-                shutterKey={c.captureShutterSeq}
-                onSimulate={(scenario) => void c.simulateScenario(scenario)}
-                onSwitchWorkMode={(mode) => void c.switchWorkMode(mode)}
-                onToggleAuxRois={(show) => void c.toggleAuxRois(show)}
-                onToggleMirror={(mirror) => void c.toggleMirrorHorizontal(mirror)}
-                onManualCapture={() => void c.captureLiveFrame()}
-                onRefresh={() => c.refresh(true)}
-                onStorageChanged={c.loadStorageOverview}
-                onConfirm={c.setConfirmDialog}
-                flash={c.flash}
-                onGoStep={(nextStep, subTab) => {
-                  c.setStep(nextStep)
-                  if (subTab) c.setStep4Tab(subTab)
-                }}
-              />
-            )}
+          <div className="studio-body">
+            <EngineerNavRail
+              activeModule={c.activeModule}
+              datasetTotalSamples={Number(c.datasetSummary.total_samples || 0)}
+              isTraining={c.isTraining}
+              trainingProgressPct={Number(c.trainingStatus.progress_pct || 0)}
+              totalCount={c.totalCount}
+              engineerEntryFocusRef={c.engineerEntryFocusRef}
+              onSelectModule={(next) => c.navigateEngineer(next)}
+            />
 
-            {c.step === "train" && (
-              <TrainDeployStep
-                state={c.state}
-                models={c.models}
-                datasetSummary={c.datasetSummary}
-                trainingStatus={c.trainingStatus}
-                trainingError={c.trainingError}
-                token={c.adminToken}
-                flash={c.flash}
-                onSaved={() => c.refresh(true)}
-                onGoCollect={() => c.setStep("collect")}
-              />
-            )}
+            <main className="studio-workspace">
+              {c.activeModule === "monitor" && (
+                <LiveStudioWorkspace
+                  mode="monitor"
+                  monitorTab={c.monitorTab}
+                  onChangeMonitorTab={c.setMonitorTab}
+                  state={c.state}
+                  config={c.config}
+                  evidence={c.evidence}
+                  cycles={c.cycles}
+                  datasetSummary={c.datasetSummary}
+                  token={c.adminToken}
+                  simulating={c.simulating}
+                  mirrorHorizontal={c.mirrorHorizontal}
+                  togglingMirror={c.togglingMirror}
+                  shutterKey={c.captureShutterSeq}
+                  streamPaused={backgroundStreamPaused}
+                  totalCount={c.totalCount}
+                  passCount={c.passCount}
+                  alarmCount={c.alarmCount}
+                  avgTaktTime={c.avgTakt}
+                  statsScope={c.statsScope}
+                  onSimulate={(scenario) => void c.simulateScenario(scenario)}
+                  onSwitchWorkMode={(mode) => void c.switchWorkMode(mode)}
+                  onToggleAuxRois={(show) => void c.toggleAuxRois(show)}
+                  onToggleMirror={(mirror) => void c.toggleMirrorHorizontal(mirror)}
+                  onManualCapture={() => void c.captureLiveFrame()}
+                  onRefresh={() => c.refresh(true)}
+                  onStorageChanged={c.loadStorageOverview}
+                  onConfirm={c.setConfirmDialog}
+                  flash={c.flash}
+                  onNavigate={c.navigateEngineer}
+                />
+              )}
 
-            {c.step === "records_settings" && (
-              <RecordsSettingsStep
-                activeSubTab={c.step4Tab}
-                onChangeSubTab={c.setStep4Tab}
-                state={c.state}
-                config={c.config}
-                history={c.history}
-                models={c.models}
-                datasetSummary={c.datasetSummary}
-                storageOverview={c.storageOverview}
-                storageLoading={c.storageLoading}
-                storageError={c.storageError}
-                isInventoryAvailable={c.isBusinessInventoryAvailable}
-                cycles={c.cycles}
-                evidence={c.evidence}
-                events={c.displayedEvents}
-                eventsLoading={c.timelineLoading}
-                eventsError={c.timelineError}
-                selectedCycleId={c.displayedCycleId}
-                filmstripItems={c.filmstripItems}
-                activeSnapshot={c.activeSnapshot}
-                passCount={c.passCount}
-                alarmCount={c.alarmCount}
-                totalCount={c.totalCount}
-                token={c.adminToken}
-                mirrorHorizontal={c.mirrorHorizontal}
-                togglingMirror={c.togglingMirror}
-                flash={c.flash}
-                onConfirm={c.setConfirmDialog}
-                onSelectCycle={(id) => void c.openEvents(id)}
-                onRetryEvents={() => {
-                  if (c.displayedCycleId) void c.loadCycleEvents(c.displayedCycleId, { silent: false })
-                }}
-                onClearSelectedCycle={c.clearSelectedCycle}
-                onOpenSnapshot={(item) => {
-                  c.setActiveSnapshot(item)
-                  void c.openEvents(item.cycleId)
-                }}
-                onManualCapture={() => void c.captureLiveFrame()}
-                onSaved={async () => {
-                  await c.refresh(true)
-                  await c.loadStorageOverview()
-                }}
-                onRefreshStorage={() => void c.loadStorageOverview()}
-                onToggleAuxRois={(show) => void c.toggleAuxRois(show)}
-                onToggleMirror={(mirror) => void c.toggleMirrorHorizontal(mirror)}
-                onSwitchWorkMode={(mode) => void c.switchWorkMode(mode)}
-                onGoStep={(nextStep, subTab) => {
-                  c.setStep(nextStep)
-                  if (subTab) c.setStep4Tab(subTab)
-                }}
-              />
-            )}
-          </main>
+              {c.activeModule === "ai_studio" && (
+                <AiStudioView
+                  activeTab={c.aiTab}
+                  onChangeTab={c.setAiTab}
+                  state={c.state}
+                  config={c.config}
+                  evidence={c.evidence}
+                  cycles={c.cycles}
+                  models={c.models}
+                  datasetSummary={c.datasetSummary}
+                  trainingStatus={c.trainingStatus}
+                  trainingError={c.trainingError}
+                  token={c.adminToken}
+                  simulating={c.simulating}
+                  mirrorHorizontal={c.mirrorHorizontal}
+                  togglingMirror={c.togglingMirror}
+                  shutterKey={c.captureShutterSeq}
+                  streamPaused={backgroundStreamPaused}
+                  onSimulate={(scenario) => void c.simulateScenario(scenario)}
+                  onSwitchWorkMode={(mode) => void c.switchWorkMode(mode)}
+                  onToggleAuxRois={(show) => void c.toggleAuxRois(show)}
+                  onToggleMirror={(mirror) => void c.toggleMirrorHorizontal(mirror)}
+                  onManualCapture={() => void c.captureLiveFrame()}
+                  onRefresh={() => c.refresh(true)}
+                  onStorageChanged={c.loadStorageOverview}
+                  onConfirm={c.setConfirmDialog}
+                  flash={c.flash}
+                  onNavigate={c.navigateEngineer}
+                />
+              )}
+
+              {c.activeModule === "audit" && (
+                <AuditHubView
+                  activeTab={c.auditTab}
+                  onChangeTab={c.setAuditTab}
+                  state={c.state}
+                  models={c.models}
+                  datasetSummary={c.datasetSummary}
+                  storageOverview={c.storageOverview}
+                  storageLoading={c.storageLoading}
+                  storageError={c.storageError}
+                  isInventoryAvailable={c.isBusinessInventoryAvailable}
+                  cycles={c.cycles}
+                  evidence={c.evidence}
+                  events={c.displayedEvents}
+                  eventsLoading={c.timelineLoading}
+                  eventsError={c.timelineError}
+                  selectedCycleId={c.displayedCycleId}
+                  filmstripItems={c.filmstripItems}
+                  activeSnapshot={c.activeSnapshot}
+                  passCount={c.passCount}
+                  alarmCount={c.alarmCount}
+                  totalCount={c.totalCount}
+                  token={c.adminToken}
+                  flash={c.flash}
+                  onConfirm={c.setConfirmDialog}
+                  onSelectCycle={(id) => void c.openEvents(id)}
+                  onRetryEvents={() => {
+                    if (c.displayedCycleId) void c.loadCycleEvents(c.displayedCycleId, { silent: false })
+                  }}
+                  onClearSelectedCycle={c.clearSelectedCycle}
+                  onOpenSnapshot={(item) => {
+                    c.setActiveSnapshot(item)
+                    void c.openEvents(item.cycleId)
+                  }}
+                  onManualCapture={() => void c.captureLiveFrame()}
+                  onSaved={async () => {
+                    await c.refresh(true)
+                    await c.loadStorageOverview()
+                  }}
+                  onRefreshStorage={() => void c.loadStorageOverview()}
+                  onNavigate={c.navigateEngineer}
+                />
+              )}
+
+              {c.activeModule === "settings" && (
+                <SystemSettingsView
+                  activeCategory={c.settingsCategory}
+                  onChangeCategory={c.setSettingsCategory}
+                  state={c.state}
+                  config={c.config}
+                  history={c.history}
+                  token={c.adminToken}
+                  mirrorHorizontal={c.mirrorHorizontal}
+                  togglingMirror={c.togglingMirror}
+                  flash={c.flash}
+                  onSaved={() => c.refresh(true)}
+                  onToggleAuxRois={(show) => void c.toggleAuxRois(show)}
+                  onToggleMirror={(mirror) => void c.toggleMirrorHorizontal(mirror)}
+                  onSwitchWorkMode={(mode) => void c.switchWorkMode(mode)}
+                  onOpenRrAudit={() => c.setRrAuditOpen(true)}
+                  onOpenShowcase={() => {
+                    c.setShowShowcase(true)
+                    window.history.replaceState(null, "", "/?showcase=1")
+                  }}
+                  onLockSession={() => c.lockEngineerSession("已锁定后台，返回普通监看")}
+                  onNavigate={c.navigateEngineer}
+                />
+              )}
+            </main>
+          </div>
 
           <StationStatusbar
             camW={c.camW}
@@ -233,15 +269,9 @@ function App() {
         onClose={() => c.setConfirmDialog(null)}
       />
 
-      {c.notice && (
-        <div className="toast" role="status">
-          <span>{c.notice}</span>
-          <button type="button" onClick={() => c.setNotice("")} aria-label="关闭通知">
-            <X size={16} aria-hidden="true" />
-          </button>
-        </div>
-      )}
-    </div>
+      <Toaster theme={c.theme} position="bottom-right" richColors={false} closeButton />
+      </div>
+    </LazyMotion>
   )
 }
 

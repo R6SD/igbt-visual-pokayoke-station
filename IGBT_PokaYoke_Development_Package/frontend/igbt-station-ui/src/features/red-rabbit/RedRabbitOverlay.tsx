@@ -10,6 +10,7 @@ import {
   Unlock,
   X,
 } from "lucide-react"
+import { api } from "@/api/stationClient"
 import { CameraFrame } from "@/components/CameraFrame"
 import { type Data, labelText, reasonOf } from "@/lib/station"
 import {
@@ -40,24 +41,7 @@ async function rrRequest<T>(
   if (!headers.has("Content-Type") && options.body) {
     headers.set("Content-Type", "application/json")
   }
-  if (adminToken) {
-    headers.set("X-Admin-Token", adminToken)
-  }
-  const response = await fetch(path, { ...options, headers })
-  let payload: Record<string, unknown>
-  try {
-    payload = (await response.json()) as Record<string, unknown>
-  } catch {
-    payload = {}
-  }
-  if (!response.ok) {
-    const detail =
-      typeof payload.detail === "string" && payload.detail
-        ? payload.detail
-        : `HTTP ${response.status}`
-    throw new Error(detail)
-  }
-  return payload as T
+  return api<T>(path, { ...options, headers }, adminToken)
 }
 
 function formatMsTimestamp(ms?: number | null): string {

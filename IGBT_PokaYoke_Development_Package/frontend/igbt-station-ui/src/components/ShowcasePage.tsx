@@ -30,7 +30,7 @@ const verdictCases: Record<
     rows: [
       ["双手握持", "左右均在位"],
       ["标签状态", "划除 / 遮挡 / 脱落"],
-      ["确认计时", "1.20 s"],
+      ["确认计时", "0.40 s（可配）"],
       ["存证校验", "SHA256 归档"],
     ],
   },
@@ -128,8 +128,8 @@ export function ShowcasePage({ onEnterStation }: ShowcasePageProps) {
                 <span>实时视觉采集</span>
               </div>
               <div className="sc-spec-card">
-                <b>1.20 s</b>
-                <span>脱落确认门限</span>
+                <b>0.40 s</b>
+                <span>脱落确认（可配）</span>
               </div>
               <div className="sc-spec-card">
                 <b>C++20</b>

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { RefreshCw, ShieldAlert, ShieldCheck, Sliders, Upload } from "lucide-react"
+import { api, isAbortError } from "@/api/stationClient"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { type Data, fmt, reasonOf } from "@/lib/station"
@@ -21,54 +22,55 @@ const MODE_LABELS: Record<string, { text: string; tone: string }> = {
 }
 
 async function oodApi<T = Data>(path: string, options: RequestInit = {}, token = ""): Promise<T> {
-  const headers = new Headers(options.headers)
-  if (token) headers.set("X-Admin-Token", token)
-  const res = await fetch(path, { ...options, headers })
-  let body: Record<string, unknown>
-  try {
-    body = (await res.json()) as Record<string, unknown>
-  } catch {
-    body = {}
-  }
-  if (!res.ok) {
-    const detail = typeof body.detail === "string" && body.detail ? body.detail : `HTTP ${res.status}`
-    throw new Error(detail)
-  }
-  return body as T
+  return api<T>(path, options, token)
 }
 
 export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardProps) {
-  const initialClassifier = state.label_ood_classifier as Data | undefined
+  const stateClassifier =
+    state.label_ood_classifier && typeof state.label_ood_classifier === "object"
+      ? (state.label_ood_classifier as Data)
+      : null
   const [liveStatus, setLiveStatus] = useState<Data | null>(null)
+  const [mutationPatch, setMutationPatch] = useState<{ sig: string; data: Data } | null>(null)
   const [quantile, setQuantile] = useState("0.98")
   const [probThreshold, setProbThreshold] = useState(() =>
-    initialClassifier?.calibration?.prob_threshold != null
-      ? String(initialClassifier.calibration.prob_threshold)
+    stateClassifier?.calibration?.prob_threshold != null
+      ? String(stateClassifier.calibration.prob_threshold)
       : "0.85"
   )
   const [gateEnabled, setGateEnabled] = useState(() =>
-    typeof initialClassifier?.gate_config?.gate_enabled === "boolean"
-      ? initialClassifier.gate_config.gate_enabled
+    typeof stateClassifier?.gate_config?.gate_enabled === "boolean"
+      ? stateClassifier.gate_config.gate_enabled
       : true
   )
   const [alarmStreak, setAlarmStreak] = useState(() =>
-    initialClassifier?.gate_config?.alarm_streak_threshold != null
-      ? String(initialClassifier.gate_config.alarm_streak_threshold)
+    stateClassifier?.gate_config?.alarm_streak_threshold != null
+      ? String(stateClassifier.gate_config.alarm_streak_threshold)
       : "5"
   )
   const [calFile, setCalFile] = useState<File | null>(null)
+  const calFileInputRef = useRef<HTMLInputElement | null>(null)
+  const formDirtyRef = useRef(false)
 
   const [calibrating, setCalibrating] = useState(false)
   const [uploading, setUploading] = useState(false)
   const [savingCfg, setSavingCfg] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
 
-  const statusObj: Data = liveStatus || state.label_ood_classifier || {}
+  const stateClassifierSig = stateClassifier ? JSON.stringify(stateClassifier) : ""
+  const activeMutationStatus =
+    mutationPatch && mutationPatch.sig === stateClassifierSig ? mutationPatch.data : null
+  const statusObj: Data = {
+    ...(liveStatus ?? {}),
+    ...(stateClassifier ?? {}),
+    ...(activeMutationStatus ?? {}),
+  }
   const calObj: Data | null = statusObj.calibration || null
   const gateCfg: Data = statusObj.gate_config || {}
   const lastEval: Data | null = statusObj.last_eval || null
 
-  const syncFromStatus = useCallback((st: Data) => {
+  const syncFromStatus = useCallback((st: Data, force = false) => {
+    if (!force && formDirtyRef.current) return
     const gc = st?.gate_config
     if (gc && typeof gc === "object") {
       if (typeof gc.gate_enabled === "boolean") setGateEnabled(gc.gate_enabled)
@@ -79,6 +81,16 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
       setProbThreshold(String(cal.prob_threshold))
     }
   }, [])
+
+  const applyMutationClassifier = useCallback(
+    (next: Data) => {
+      formDirtyRef.current = false
+      setMutationPatch({ sig: stateClassifierSig, data: next })
+      setLiveStatus(next)
+      syncFromStatus(next, true)
+    },
+    [stateClassifierSig, syncFromStatus]
+  )
 
   const fetchOodStatus = useCallback(async () => {
     setRefreshing(true)
@@ -93,23 +105,34 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
     }
   }, [syncFromStatus])
 
+  const stateModelVersion = stateClassifier?.model_version
+  const stateModelKind = stateClassifier?.model_kind
+
   useEffect(() => {
+    const controller = new AbortController()
     let active = true
-    void (async () => {
-      try {
-        const data = await oodApi<Data>("/api/models/ood/status")
+    void oodApi<Data>("/api/models/ood/status", { signal: controller.signal })
+      .then((data) => {
         if (active) {
           setLiveStatus(data)
           syncFromStatus(data)
         }
-      } catch {
+      })
+      .catch((err) => {
+        if (!active || isAbortError(err)) return
         /* 保留 state 轮询快照 */
-      }
-    })()
+      })
     return () => {
       active = false
+      controller.abort()
     }
-  }, [syncFromStatus])
+  }, [syncFromStatus, stateModelVersion, stateModelKind])
+
+  useEffect(() => {
+    if (stateClassifier && !formDirtyRef.current) {
+      syncFromStatus(stateClassifier)
+    }
+  }, [stateClassifier, syncFromStatus])
 
   const backendMode = String(statusObj.backend_mode || "heuristic_fallback")
   const modeMeta = MODE_LABELS[backendMode] || { text: backendMode, tone: "plain" }
@@ -152,8 +175,7 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
         token
       )
       if (res.label_ood_classifier) {
-        setLiveStatus(res.label_ood_classifier)
-        syncFromStatus(res.label_ood_classifier)
+        applyMutationClassifier(res.label_ood_classifier)
       }
       flash("OOD 分布标定完成，已联动触发红兔点检")
       await onUpdated()
@@ -182,10 +204,10 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
         token
       )
       if (res.label_ood_classifier) {
-        setLiveStatus(res.label_ood_classifier)
-        syncFromStatus(res.label_ood_classifier)
+        applyMutationClassifier(res.label_ood_classifier)
       }
       setCalFile(null)
+      if (calFileInputRef.current) calFileInputRef.current.value = ""
       flash("已导入 OOD 标定参数，已触发红兔点检")
       await onUpdated()
     } catch (err) {
@@ -217,8 +239,7 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
         token
       )
       if (res.label_ood_classifier) {
-        setLiveStatus(res.label_ood_classifier)
-        syncFromStatus(res.label_ood_classifier)
+        applyMutationClassifier(res.label_ood_classifier)
       }
       flash("已更新 OOD 双门控策略")
       await onUpdated()
@@ -383,7 +404,10 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
                 max="1"
                 step="0.01"
                 value={probThreshold}
-                onChange={(e) => setProbThreshold(e.target.value)}
+                onChange={(e) => {
+                  formDirtyRef.current = true
+                  setProbThreshold(e.target.value)
+                }}
                 className="mono"
               />
             </div>
@@ -407,6 +431,7 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
               </label>
               <Input
                 id="ood-cal-file"
+                ref={calFileInputRef}
                 type="file"
                 accept=".json,application/json"
                 onChange={(e) => setCalFile(e.target.files?.[0] || null)}
@@ -435,7 +460,10 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
                 max="30"
                 step="1"
                 value={alarmStreak}
-                onChange={(e) => setAlarmStreak(e.target.value)}
+                onChange={(e) => {
+                  formDirtyRef.current = true
+                  setAlarmStreak(e.target.value)
+                }}
                 className="mono"
               />
             </div>
@@ -444,7 +472,10 @@ export function LabelOodCard({ state, token, flash, onUpdated }: LabelOodCardPro
                 <input
                   type="checkbox"
                   checked={gateEnabled}
-                  onChange={(e) => setGateEnabled(e.target.checked)}
+                  onChange={(e) => {
+                    formDirtyRef.current = true
+                    setGateEnabled(e.target.checked)
+                  }}
                 />
                 启用双门控
               </label>

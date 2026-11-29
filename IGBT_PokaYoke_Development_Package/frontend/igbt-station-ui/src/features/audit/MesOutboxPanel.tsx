@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react"
+import { api } from "@/api/stationClient"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { type Data, fmt, pipeText, reasonOf } from "@/lib/station"
@@ -33,14 +34,7 @@ async function mesApi<T = Data>(path: string, options: RequestInit = {}, token =
   if (!headers.has("Content-Type") && options.body) {
     headers.set("Content-Type", "application/json")
   }
-  if (token) headers.set("X-Admin-Token", token)
-  const res = await fetch(path, { ...options, headers })
-  const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>
-  if (!res.ok) {
-    const detail = typeof payload.detail === "string" && payload.detail ? payload.detail : `HTTP ${res.status}`
-    throw new Error(detail)
-  }
-  return payload as T
+  return api<T>(path, { ...options, headers }, token)
 }
 
 function formatMs(ms?: number | null): string {
@@ -89,8 +83,41 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
   )
   const [wlReason, setWlReason] = useState(() => stateMes?.whitelist?.reason || "")
 
-  const mes = outboxResp?.status ?? stateMes
-  const counts = outboxResp?.counts ?? mes?.outbox_counts ?? {
+  const cfgDirtyRef = useRef(false)
+  const bindDirtyRef = useRef(false)
+  const wlDirtyRef = useRef(false)
+
+  useEffect(() => {
+    const cfg = stateMes?.config
+    if (!cfg || cfgDirtyRef.current) return
+    setCfgEnabled(Boolean(cfg.enabled))
+    setCfgUrl(cfg.base_url || "http://127.0.0.1:9000")
+    setCfgStationId(cfg.station_id || "STATION_01")
+    setCfgFailTimeoutS(String(Math.round((cfg.heartbeat_fail_lock_ms ?? 60000) / 1000)))
+  }, [stateMes?.config])
+
+  useEffect(() => {
+    const lot = stateMes?.active_lot
+    if (!lot || bindDirtyRef.current) return
+    setWoId(lot.work_order_id || "")
+    setLotId(lot.lot_id || "")
+    setPartNumber(lot.part_number || "IGBT-TO247")
+    setPipeColor(lot.expected_pipe_color || "yellow")
+  }, [stateMes?.active_lot])
+
+  useEffect(() => {
+    const wl = stateMes?.whitelist
+    if (!wl || wlDirtyRef.current) return
+    setWlApproved(Boolean(wl.approved))
+    setWlActor(wl.actor_id || "QE_01")
+    setWlRole(wl.actor_role === "ENGINEER" ? "ENGINEER" : "QE")
+    setWlMaxTubes(String(wl.max_tubes ?? 50))
+    setWlMaxMinutes(String(Math.round((wl.max_duration_ms ?? 1800000) / 60000)))
+    setWlReason(wl.reason || "")
+  }, [stateMes?.whitelist])
+
+  const mes = stateMes ?? outboxResp?.status ?? null
+  const counts = stateMes?.outbox_counts ?? outboxResp?.counts ?? {
     pending: 0,
     in_flight: 0,
     acked: 0,
@@ -160,6 +187,7 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
         },
         token
       )
+      cfgDirtyRef.current = false
       flash("MES 网关连接配置已保存")
     })
   }
@@ -181,6 +209,7 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
         },
         token
       )
+      bindDirtyRef.current = false
       flash(
         res.red_rabbit_triggered
           ? "工单/Lot 在线绑定成功，已自动触发红兔换批强制点检 (LOT_CHANGE)"
@@ -209,6 +238,7 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
         },
         token
       )
+      wlDirtyRef.current = false
       flash(wlApproved ? `受控白名单已审批生效（上限 ${maxTubes} 管 / ${maxMin} 分钟）` : "受控白名单已撤回")
     })
   }
@@ -311,7 +341,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                 <Input
                   id="mes-base-url"
                   value={cfgUrl}
-                  onChange={(e) => setCfgUrl(e.target.value)}
+                  onChange={(e) => {
+                    cfgDirtyRef.current = true
+                    setCfgUrl(e.target.value)
+                  }}
                   placeholder="http://127.0.0.1:9000"
                   className="mono"
                   style={{ fontSize: 16, fontWeight: 400 }}
@@ -325,7 +358,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                   <Input
                     id="mes-station-id"
                     value={cfgStationId}
-                    onChange={(e) => setCfgStationId(e.target.value)}
+                    onChange={(e) => {
+                      cfgDirtyRef.current = true
+                      setCfgStationId(e.target.value)
+                    }}
                     className="mono"
                     style={{ fontSize: 16, fontWeight: 400 }}
                   />
@@ -340,7 +376,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                     min="1"
                     max="600"
                     value={cfgFailTimeoutS}
-                    onChange={(e) => setCfgFailTimeoutS(e.target.value)}
+                    onChange={(e) => {
+                      cfgDirtyRef.current = true
+                      setCfgFailTimeoutS(e.target.value)
+                    }}
                     className="mono"
                     style={{ fontSize: 16, fontWeight: 400 }}
                   />
@@ -353,7 +392,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                 <input
                   type="checkbox"
                   checked={cfgEnabled}
-                  onChange={(e) => setCfgEnabled(e.target.checked)}
+                  onChange={(e) => {
+                    cfgDirtyRef.current = true
+                    setCfgEnabled(e.target.checked)
+                  }}
                 />
                 启用 MES 强管控（关闭时保持本地静默兼容）
               </label>
@@ -441,7 +483,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                 <Input
                   id="mes-bind-wo"
                   value={woId}
-                  onChange={(e) => setWoId(e.target.value)}
+                  onChange={(e) => {
+                    bindDirtyRef.current = true
+                    setWoId(e.target.value)
+                  }}
                   placeholder="WO-20261127-01"
                   className="mono"
                   style={{ fontSize: 16, fontWeight: 400 }}
@@ -454,7 +499,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                 <Input
                   id="mes-bind-lot"
                   value={lotId}
-                  onChange={(e) => setLotId(e.target.value)}
+                  onChange={(e) => {
+                    bindDirtyRef.current = true
+                    setLotId(e.target.value)
+                  }}
                   placeholder="LOT-A001"
                   className="mono"
                   style={{ fontSize: 16, fontWeight: 400 }}
@@ -470,7 +518,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                 <Input
                   id="mes-bind-part"
                   value={partNumber}
-                  onChange={(e) => setPartNumber(e.target.value)}
+                  onChange={(e) => {
+                    bindDirtyRef.current = true
+                    setPartNumber(e.target.value)
+                  }}
                   className="mono"
                   style={{ fontSize: 16, fontWeight: 400 }}
                 />
@@ -479,7 +530,13 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                 <label htmlFor="mes-bind-color" style={{ fontSize: 14, fontWeight: 600 }}>
                   预期管色
                 </label>
-                <Select value={pipeColor} onValueChange={setPipeColor}>
+                <Select
+                  value={pipeColor}
+                  onValueChange={(v) => {
+                    bindDirtyRef.current = true
+                    setPipeColor(v)
+                  }}
+                >
                   <SelectTrigger id="mes-bind-color" style={{ fontSize: 16, fontWeight: 400 }}>
                     <SelectValue />
                   </SelectTrigger>
@@ -541,7 +598,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
               <Input
                 id="mes-wl-actor"
                 value={wlActor}
-                onChange={(e) => setWlActor(e.target.value)}
+                onChange={(e) => {
+                  wlDirtyRef.current = true
+                  setWlActor(e.target.value)
+                }}
                 className="mono"
                 style={{ fontSize: 16, fontWeight: 400 }}
               />
@@ -550,7 +610,13 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
               <label htmlFor="mes-wl-role" style={{ fontSize: 14, fontWeight: 600 }}>
                 审批角色
               </label>
-              <Select value={wlRole} onValueChange={(v) => setWlRole(v === "ENGINEER" ? "ENGINEER" : "QE")}>
+              <Select
+                value={wlRole}
+                onValueChange={(v) => {
+                  wlDirtyRef.current = true
+                  setWlRole(v === "ENGINEER" ? "ENGINEER" : "QE")
+                }}
+              >
                 <SelectTrigger id="mes-wl-role" style={{ fontSize: 16, fontWeight: 400 }}>
                   <SelectValue />
                 </SelectTrigger>
@@ -570,7 +636,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                 min="1"
                 max="50"
                 value={wlMaxTubes}
-                onChange={(e) => setWlMaxTubes(e.target.value)}
+                onChange={(e) => {
+                  wlDirtyRef.current = true
+                  setWlMaxTubes(e.target.value)
+                }}
                 className="mono"
                 style={{ fontSize: 16, fontWeight: 400 }}
               />
@@ -585,7 +654,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
                 min="1"
                 max="30"
                 value={wlMaxMinutes}
-                onChange={(e) => setWlMaxMinutes(e.target.value)}
+                onChange={(e) => {
+                  wlDirtyRef.current = true
+                  setWlMaxMinutes(e.target.value)
+                }}
                 className="mono"
                 style={{ fontSize: 16, fontWeight: 400 }}
               />
@@ -600,7 +672,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
               <Input
                 id="mes-wl-reason"
                 value={wlReason}
-                onChange={(e) => setWlReason(e.target.value)}
+                onChange={(e) => {
+                  wlDirtyRef.current = true
+                  setWlReason(e.target.value)
+                }}
                 placeholder="例如：车间核心交换机维护期间临时允许当前已签批 Lot 离线作业"
                 style={{ fontSize: 16, fontWeight: 400 }}
               />
@@ -609,7 +684,10 @@ export function MesOutboxPanel({ state, token, flash, onUpdated }: MesOutboxPane
               <input
                 type="checkbox"
                 checked={wlApproved}
-                onChange={(e) => setWlApproved(e.target.checked)}
+                onChange={(e) => {
+                  wlDirtyRef.current = true
+                  setWlApproved(e.target.checked)
+                }}
               />
               批准白名单
             </label>

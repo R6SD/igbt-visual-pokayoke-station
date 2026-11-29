@@ -1,8 +1,16 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- 运行时数据结构由后端 SQLite 模式定义 */
 export type Data = Record<string, any>
 
-export const fmt = (v: unknown, digits = 1) =>
-  v === null || v === undefined || v === "" || !Number.isFinite(Number(v)) ? "—" : Number(v).toFixed(digits)
+export function toFiniteNumber(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === "" || typeof raw === "boolean") return null
+  const n = Number(raw)
+  return Number.isFinite(n) ? n : null
+}
+
+export const fmt = (v: unknown, digits = 1) => {
+  const n = toFiniteNumber(v)
+  return n === null ? "—" : n.toFixed(digits)
+}
 
 const fsmText: Record<string, string> = {
   WAIT_PART: "等待入位",
@@ -87,15 +95,16 @@ export const deriveOutcome = (state: Data) => {
   return state.outcome === "WAITING" && !state.view_valid ? "VIEW_INVALID" : state.outcome || "WAITING"
 }
 
-export const C_LIMIT_MS = 1200
+export const C_LIMIT_MS = 400
 
-export function formatCTimerSeconds(ms: number, digits: 1 | 2 = 1): string {
+export function formatCTimerSeconds(ms: number, digits: 1 | 2 = 1, cLimitMs: number = C_LIMIT_MS): string {
+  const limit = Number.isFinite(cLimitMs) && cLimitMs >= 0 ? cLimitMs : C_LIMIT_MS
   const clamped = Math.max(0, Number.isFinite(ms) ? ms : 0)
   const factor = digits === 2 ? 100 : 10
   const stepMs = 1000 / factor
-  const maxSteps = Math.floor(C_LIMIT_MS / stepMs)
+  const maxSteps = Math.floor(limit / stepMs)
   const flooredSteps = Math.floor(clamped / stepMs)
-  const safeSteps = clamped < C_LIMIT_MS ? Math.min(maxSteps - 1, flooredSteps) : flooredSteps
+  const safeSteps = clamped < limit && maxSteps > 0 ? Math.min(maxSteps - 1, flooredSteps) : flooredSteps
   return (Math.max(0, safeSteps) / factor).toFixed(digits)
 }
 
@@ -115,8 +124,8 @@ const reasonText: Record<string, string> = {
   GRIP_MISSING: "双手未就位",
   A_CROSSED_OUT: "已划除确认放行",
   B_COVERED: "已遮挡确认放行",
-  C_REMOVED: "已脱落满 1.2 秒放行",
-  C_ABSENT_CONFIRMED: "已脱落满 1.2 秒放行",
+  C_REMOVED: "已脱落满 0.4 秒放行",
+  C_ABSENT_CONFIRMED: "已脱落满 0.4 秒放行",
   INITIAL_LABEL_ABSENT: "入位缺失初始标签",
   LABEL_STILL_COMPLETE_AFTER_RELEASE: "移出时标签未处理",
   VIEW_OR_QUALITY_INVALID: "光学条件未达标",
@@ -172,14 +181,28 @@ const reasonText: Record<string, string> = {
   MES_LOT_SIGNATURE_INVALID: "离线批次缓存 SHA-256 签名校验失败",
   MES_LOT_CACHE_EXPIRED: "离线批次缓存有效期已过，请联网重绑",
   MES_DISABLED: "MES 网关未启用",
+  LOW_CONFIDENCE_GRAY_ZONE: "模型低置信度灰区（主动学习待复核）",
+  MANUAL_INBOX_FLAG: "工程师手动送入难例收件箱",
+  ROI_UNCALIBRATED: "固定五区严格锁未标定",
+  CALIBRATION_RESOLUTION_MISMATCH: "标定分辨率与当前相机流不一致",
 }
 
-export const reasonOf = (code?: string) => (code ? reasonText[code] || fsmText[code] || code.replaceAll("_", " ") : "")
+export function reasonOf(code?: string, cLimitMs: number = C_LIMIT_MS): string {
+  if (!code) return ""
+  if (code === "C_REMOVED" || code === "C_ABSENT_CONFIRMED") {
+    const limit = Math.max(0, Number.isFinite(cLimitMs) ? cLimitMs : C_LIMIT_MS)
+    if (limit === 0) return "已脱落即时确认放行"
+    const secText = (limit / 1000).toFixed(limit % 100 === 0 ? 1 : 2)
+    return `已脱落满 ${secText} 秒放行`
+  }
+  return reasonText[code] || fsmText[code] || code.replaceAll("_", " ")
+}
 
-export function guidanceFor(state: Data) {
+export function guidanceFor(state: Data, cLimitMs?: number) {
   const outcome = deriveOutcome(state)
   const valid = state.view_valid === true
-  const cTimer = Math.max(0, Number(state.c_timer_ms || 0))
+  const cTimer = Math.max(0, toFiniteNumber(state.c_timer_ms) ?? 0)
+  const limit = Math.max(0, cLimitMs ?? toFiniteNumber(state.c_absent_duration_ms) ?? C_LIMIT_MS)
 
   if (outcome === "FAULT" || state.camera_status === "FAULT") {
     return { title: "工位异常闭锁" }
@@ -233,8 +256,8 @@ export function guidanceFor(state: Data) {
     }
     return { title: "请轻转料管避反光" }
   }
-  if (cTimer > 0 && cTimer < C_LIMIT_MS) {
-    return { title: `脱落确认 ${formatCTimerSeconds(cTimer, 1)} / 1.2s` }
+  if (cTimer > 0 && cTimer < limit) {
+    return { title: `脱落确认 ${formatCTimerSeconds(cTimer, 1, limit)} / ${(limit / 1000).toFixed(1)}s` }
   }
   if (outcome === "PASS") {
     return { title: "合格放行" }
@@ -256,3 +279,50 @@ export const dateTimeOf = (iso?: string) =>
         second: "2-digit",
       })
     : "—"
+
+/** Build strict PUT /api/config payload omitting server-owned metadata fields */
+export function buildSafeConfigPayload(
+  config: Data,
+  overrides: {
+    camera_device_id?: string
+    camera_width?: number
+    camera_height?: number
+    camera_covers_both_ends?: boolean
+    roi_lock_enabled?: boolean
+    workzone_roi?: [number, number, number, number]
+    rois?: Data
+    thresholds?: Data
+  } = {}
+): Data {
+  const defaultWorkzone: [number, number, number, number] = [0.04, 0.04, 0.96, 0.96]
+  const curWz =
+    Array.isArray(config?.workzone_roi) && config.workzone_roi.length === 4
+      ? config.workzone_roi.map(Number)
+      : defaultWorkzone
+  const curThresholds =
+    config?.thresholds && typeof config.thresholds === "object"
+      ? { ...config.thresholds }
+      : {
+          hand_glove_confidence: 0.7,
+          label_min_confidence: 0.85,
+          label_min_margin: 0.15,
+          stable_state_ms: 500,
+          min_stable_frames: 5,
+          min_laplacian_variance: 120.0,
+          min_brightness: 55.0,
+          max_brightness: 225.0,
+          max_overexposed_fraction: 0.08,
+        }
+  return {
+    camera_device_id: overrides.camera_device_id ?? String(config?.camera_device_id || "CAM_STATION_01"),
+    camera_width: overrides.camera_width ?? (toFiniteNumber(config?.camera_width) || 1280),
+    camera_height: overrides.camera_height ?? (toFiniteNumber(config?.camera_height) || 720),
+    camera_covers_both_ends:
+      overrides.camera_covers_both_ends ?? Boolean(config?.camera_covers_both_ends ?? true),
+    roi_lock_enabled:
+      overrides.roi_lock_enabled ?? Boolean(config?.roi_lock_enabled ?? false),
+    workzone_roi: overrides.workzone_roi ?? curWz,
+    rois: overrides.rois ?? (config?.rois && typeof config.rois === "object" ? config.rois : {}),
+    thresholds: { ...curThresholds, ...(overrides.thresholds ?? {}) },
+  }
+}

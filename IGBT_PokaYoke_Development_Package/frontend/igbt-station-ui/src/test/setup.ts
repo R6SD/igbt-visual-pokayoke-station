@@ -44,4 +44,27 @@ if (typeof Element !== "undefined") {
   if (!Element.prototype.scrollIntoView) {
     Element.prototype.scrollIntoView = () => {}
   }
+  if (!Element.prototype.animate) {
+    Element.prototype.animate = (() =>
+      ({
+        cancel: () => {},
+        finish: () => {},
+        pause: () => {},
+        play: () => {},
+        reverse: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        finished: Promise.resolve(),
+      }) as unknown as Animation)
+  }
+}
+
+if (typeof customElements !== "undefined" && !customElements.get("number-flow-react")) {
+  customElements.define(
+    "number-flow-react",
+    class NumberFlowJsdomStub extends HTMLElement {
+      willUpdate() {}
+      didUpdate() {}
+    }
+  )
 }

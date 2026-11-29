@@ -8,6 +8,8 @@ export interface FilmstripItem {
   url?: string
   videoUrl?: string
   videoCodec?: string
+  videoContainer?: string
+  videoMimeType?: string
   videoFps?: number
   videoSizeBytes?: number
   timestamp: string

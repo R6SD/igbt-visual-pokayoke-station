@@ -248,7 +248,7 @@ function EngineerAuthDialogContent({
         <header className="panel-head">
           <Lock size={16} aria-hidden="true" />
           <Dialog.Title asChild>
-            <h2 id="engineer-auth-title">工程师登录</h2>
+            <h2 id="engineer-auth-title">进入后台设置</h2>
           </Dialog.Title>
           <div className="right">
             <button
@@ -262,7 +262,7 @@ function EngineerAuthDialogContent({
           </div>
         </header>
 
-        <Dialog.Description className="sr-only">工程师权限验证</Dialog.Description>
+        <Dialog.Description className="sr-only">验证管理口令以进入监看统计、画质调控与系统设置</Dialog.Description>
 
         <form className="auth-form" onSubmit={(e) => void handleSubmit(e)} noValidate>
           <div className="field">

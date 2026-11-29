@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { AlertTriangle, Sparkles } from "lucide-react"
 import { api } from "@/api/stationClient"
+import { ErrorGalleryPanel } from "@/features/training/ErrorGalleryPanel"
 import { LabelOodCard } from "@/features/training/LabelOodCard"
 import { ModelDeployInspector } from "@/features/training/ModelDeployInspector"
 import { labelText, type Data } from "@/lib/station"
@@ -8,6 +9,7 @@ import { getClassCounts, isDatasetReady, sampleClassDefs } from "@/types/station
 
 export function TrainDeployStep({
   state,
+  config = {},
   models,
   datasetSummary,
   trainingStatus,
@@ -18,6 +20,7 @@ export function TrainDeployStep({
   onGoCollect,
 }: {
   state: Data
+  config?: Data
   models: Data[]
   datasetSummary: Data
   trainingStatus: Data
@@ -215,6 +218,13 @@ export function TrainDeployStep({
         </section>
 
         <LabelOodCard state={state} token={token} flash={flash} onUpdated={onSaved} />
+        <ErrorGalleryPanel
+          config={config}
+          latestRun={latestRun}
+          token={token}
+          flash={flash}
+          onSaved={onSaved}
+        />
       </div>
 
       <ModelDeployInspector

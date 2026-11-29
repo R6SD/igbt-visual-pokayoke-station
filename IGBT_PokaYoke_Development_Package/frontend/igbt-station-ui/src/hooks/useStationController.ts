@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { ApiError, api, isAbortError } from "@/api/stationClient"
+import { toast } from "sonner"
+import { ApiError, api, isAbortError, setUnauthorizedHandler } from "@/api/stationClient"
 import type { FilmstripItem } from "@/components/Filmstrip"
 import type { RedRabbitStatus } from "@/features/red-rabbit/types"
 import { useEngineerSession } from "@/hooks/useEngineerSession"
@@ -12,9 +13,13 @@ import {
   isInteractiveTarget,
   readStoredThemePreference,
   writeStoredThemePreference,
+  type AiStudioTab,
+  type AuditTab,
   type ConfirmDialogState,
-  type EngineerStep,
-  type RecordsSettingsTab,
+  type EngineerModule,
+  type EngineerSubTab,
+  type MonitorInspectorTab,
+  type SettingsCategory,
 } from "@/types/station"
 
 export function useStationController() {
@@ -23,8 +28,11 @@ export function useStationController() {
     return sp.get("showcase") === "1" || sp.get("page") === "showcase"
   })
 
-  const [step, setStep] = useState<EngineerStep>("monitor")
-  const [step4Tab, setStep4Tab] = useState<RecordsSettingsTab>("records")
+  const [activeModule, setActiveModule] = useState<EngineerModule>("monitor")
+  const [monitorTab, setMonitorTab] = useState<MonitorInspectorTab>("runtime")
+  const [aiTab, setAiTab] = useState<AiStudioTab>("collect")
+  const [auditTab, setAuditTab] = useState<AuditTab>("records")
+  const [settingsCategory, setSettingsCategory] = useState<SettingsCategory>("camera")
   const [theme, setTheme] = useState<"light" | "dark">(() => readStoredThemePreference())
 
   useEffect(() => {
@@ -84,14 +92,12 @@ export function useStationController() {
     loading: boolean
     error: string
   }>({ cycleId: "", events: [], loading: false, error: "" })
-  const [notice, setNotice] = useState("")
   const [refreshing, setRefreshing] = useState(false)
   const [simulating, setSimulating] = useState("")
   const [togglingMirror, setTogglingMirror] = useState(false)
   const [captureShutterSeq, setCaptureShutterSeq] = useState(0)
   const [activeSnapshot, setActiveSnapshot] = useState<FilmstripItem | null>(null)
 
-  const noticeTimerRef = useRef<number | null>(null)
   const refreshTimerRef = useRef<number | null>(null)
   const selectedCycleRef = useRef<string>(selectedCycleId)
   const refreshSeqRef = useRef(0)
@@ -126,14 +132,15 @@ export function useStationController() {
   const isBusinessInventoryAvailable = useCallback(() => hasInventoryRef.current, [])
 
   const flash = useCallback((message: string) => {
-    setNotice(message)
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current)
+    const clean = String(message || "").trim()
+    if (!clean) return
+    if (/失败|错误|阻断|拒绝|FORBIDDEN|ERROR|未通过|超时/i.test(clean)) {
+      toast.error(clean)
+    } else if (/成功|已保存|已删除|已批准|已校准|已完成|已切换|已采集|已重标|已送入|已复位/i.test(clean)) {
+      toast.success(clean)
+    } else {
+      toast(clean)
     }
-    noticeTimerRef.current = window.setTimeout(() => {
-      setNotice("")
-      noticeTimerRef.current = null
-    }, 4500)
   }, [])
 
   const clearSelectedCycle = useCallback(() => {
@@ -146,12 +153,41 @@ export function useStationController() {
     setCycleTimeline({ cycleId: "", events: [], loading: false, error: "" })
   }, [])
 
+  const navigateEngineer = useCallback(
+    (nextModule: EngineerModule | "calibrate", subTab?: EngineerSubTab) => {
+      if (nextModule === "calibrate") {
+        setActiveModule("monitor")
+        setMonitorTab("optics")
+        return
+      }
+      setActiveModule(nextModule)
+      if (nextModule === "monitor" && (subTab === "runtime" || subTab === "optics")) {
+        setMonitorTab(subTab)
+      } else if (nextModule === "ai_studio" && (subTab === "collect" || subTab === "inbox" || subTab === "train")) {
+        setAiTab(subTab)
+      } else if (nextModule === "audit" && (subTab === "records" || subTab === "mes" || subTab === "storage")) {
+        setAuditTab(subTab)
+      } else if (
+        nextModule === "settings" &&
+        (subTab === "camera" ||
+          subTab === "station_network" ||
+          subTab === "evidence_video" ||
+          subTab === "safety_mode" ||
+          subTab === "history")
+      ) {
+        setSettingsCategory(subTab)
+      }
+    },
+    []
+  )
+
   const handleBeforeSessionLock = useCallback(() => {
     storageReqSeqRef.current += 1
     storageAbortRef.current?.abort()
     storageAbortRef.current = null
     hasInventoryRef.current = false
-    setStep("monitor")
+    setActiveModule("monitor")
+    setMonitorTab("runtime")
     setActiveSnapshot(null)
     setConfirmDialog(null)
     setStorageOverview(null)
@@ -162,7 +198,7 @@ export function useStationController() {
   }, [clearSelectedCycle])
 
   const handleAfterAuthenticate = useCallback(() => {
-    setStep("monitor")
+    setActiveModule("monitor")
     flash("已进入工程师工作台")
     void refreshRef.current(true)
   }, [flash])
@@ -185,12 +221,19 @@ export function useStationController() {
   })
 
   useEffect(() => {
+    setUnauthorizedHandler(() => {
+      if (roleRef.current === "engineer" || adminTokenRef.current) {
+        lockEngineerSession("工程师凭证已失效，请重新验证")
+        setAuthModalOpen(true)
+      }
+    })
+    return () => setUnauthorizedHandler(null)
+  }, [adminTokenRef, lockEngineerSession, roleRef, setAuthModalOpen])
+
+  useEffect(() => {
     const timer = setInterval(() => setCurrentTime(new Date()), 1000)
     return () => {
       clearInterval(timer)
-      if (noticeTimerRef.current !== null) {
-        window.clearTimeout(noticeTimerRef.current)
-      }
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current)
       }
@@ -321,7 +364,7 @@ export function useStationController() {
             if (!isCurrent() || isAbortError(err)) return undefined
             setConnected(false)
             setError(err instanceof Error ? err.message : "服务未连接")
-            setState({
+            const offlineFallback = {
               camera_status: "FAULT",
               camera_width: DEFAULT_CAMERA_WIDTH,
               camera_height: DEFAULT_CAMERA_HEIGHT,
@@ -334,7 +377,16 @@ export function useStationController() {
               mirror_horizontal: true,
               view_valid_reasons: ["API_UNAVAILABLE"],
               result_reason: "API_UNAVAILABLE_FAIL_CLOSED",
-            })
+            }
+            setState((prev) => ({
+              ...prev,
+              ...offlineFallback,
+              red_rabbit: prev.red_rabbit,
+              mes: prev.mes,
+              mes_blocking: prev.mes_blocking,
+              mes_block_reason: prev.mes_block_reason,
+              hardware_fault_locked: prev.hardware_fault_locked,
+            }))
             return undefined
           }
         )
@@ -348,7 +400,7 @@ export function useStationController() {
           () => undefined
         )
 
-        const evidencePromise = api<Data[]>("/api/evidence?limit=40", signalOpt, "", POLL_TIMEOUT_MS).then(
+        const evidencePromise = api<Data[]>("/api/evidence?limit=150", signalOpt, "", POLL_TIMEOUT_MS).then(
           (e) => {
             if (isCurrent()) setEvidence(e)
           },
@@ -623,7 +675,14 @@ export function useStationController() {
         return
       }
       if (e.code === "Space") {
-        if (e.repeat || isInteractiveTarget(e.target)) return
+        if (
+          roleRef.current !== "engineer" ||
+          e.repeat ||
+          isInteractiveTarget(e.target) ||
+          (activeModule === "ai_studio" && aiTab === "collect")
+        ) {
+          return
+        }
         e.preventDefault()
         void captureLiveFrame()
       } else if (e.key.toLowerCase() === "t") {
@@ -633,7 +692,7 @@ export function useStationController() {
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [showShowcase, authModalOpen, confirmDialog, activeSnapshot, captureLiveFrame])
+  }, [showShowcase, authModalOpen, confirmDialog, activeSnapshot, captureLiveFrame, roleRef, activeModule, aiTab])
 
   useEffect(() => {
     const first = window.setTimeout(() => void refresh(false, true), 0)
@@ -645,10 +704,10 @@ export function useStationController() {
   }, [refresh])
 
   useEffect(() => {
-    if (role !== "engineer" || step !== "records_settings" || step4Tab !== "storage") return
+    if (role !== "engineer" || activeModule !== "audit" || auditTab !== "storage") return
     const t = window.setTimeout(() => void loadStorageOverview(), 0)
     return () => window.clearTimeout(t)
-  }, [role, step, step4Tab, loadStorageOverview])
+  }, [role, activeModule, auditTab, loadStorageOverview])
 
   const filmstripItems: FilmstripItem[] = cycles.slice(0, 20).map((c) => {
     const imageEv = evidence.find((e) => e.cycle_id === c.cycle_id && e.kind !== "anomaly_video")
@@ -661,6 +720,8 @@ export function useStationController() {
       url: imageEv?.url,
       videoUrl: videoEv?.url,
       videoCodec: typeof vMeta?.video_codec === "string" ? vMeta.video_codec : undefined,
+      videoContainer: typeof vMeta?.video_container === "string" ? vMeta.video_container : undefined,
+      videoMimeType: typeof videoEv?.mime_type === "string" ? videoEv.mime_type : undefined,
       videoFps: typeof vMeta?.video_fps === "number" ? vMeta.video_fps : undefined,
       videoSizeBytes: typeof vMeta?.size_bytes === "number" ? vMeta.size_bytes : undefined,
       timestamp: c.updated_at_utc || c.created_at_utc || "",
@@ -723,10 +784,17 @@ export function useStationController() {
     setShowShowcase,
     role,
     adminToken,
-    step,
-    setStep,
-    step4Tab,
-    setStep4Tab,
+    activeModule,
+    setActiveModule,
+    monitorTab,
+    setMonitorTab,
+    aiTab,
+    setAiTab,
+    auditTab,
+    setAuditTab,
+    settingsCategory,
+    setSettingsCategory,
+    navigateEngineer,
     authModalOpen,
     setAuthModalOpen,
     loginTriggerRef,
@@ -754,8 +822,6 @@ export function useStationController() {
     connected,
     error,
     selectedCycleId,
-    notice,
-    setNotice,
     refreshing,
     simulating,
     togglingMirror,

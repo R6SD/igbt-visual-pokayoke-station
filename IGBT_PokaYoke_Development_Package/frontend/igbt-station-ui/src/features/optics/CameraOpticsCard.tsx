@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { Sparkles } from "lucide-react"
 import { api } from "@/api/stationClient"
 import { OpticalGauges } from "@/components/OpticalGauges"
-import type { Data } from "@/lib/station"
+import { toFiniteNumber, type Data } from "@/lib/station"
+import { isRangeCommitKey } from "@/types/station"
 
 export function CameraOpticsCard({
   state,
@@ -23,14 +24,8 @@ export function CameraOpticsCard({
   const [draftOptics, setDraftOptics] = useState<{ exposure?: number; gain?: number; focus?: number }>({})
   const opticsCommitTimerRef = useRef<number | null>(null)
   const opticsPendingPatchRef = useRef<{ exposure?: number; gain?: number; focus?: number }>({})
-
-  useEffect(() => {
-    return () => {
-      if (opticsCommitTimerRef.current !== null) {
-        window.clearTimeout(opticsCommitTimerRef.current)
-      }
-    }
-  }, [])
+  const isDraggingRef = useRef(false)
+  const inFlightPatchRef = useRef<Promise<void> | null>(null)
 
   const submitOpticsPatch = useCallback(
     async (patch: Record<string, unknown>, quiet = false) => {
@@ -39,22 +34,32 @@ export function CameraOpticsCard({
         return
       }
       setOpticsBusy(true)
+      const p = (async () => {
+        try {
+          await api<Data>(
+            "/api/camera/optics",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(patch),
+            },
+            token
+          )
+          if (!quiet) flash("光学参数已应用并锁定")
+          await onRefresh()
+        } catch (err) {
+          flash(`光学参数设置失败：${err instanceof Error ? err.message : err}`)
+        } finally {
+          setOpticsBusy(false)
+        }
+      })()
+      inFlightPatchRef.current = p
       try {
-        await api<Data>(
-          "/api/camera/optics",
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(patch),
-          },
-          token
-        )
-        if (!quiet) flash("光学参数已应用并锁定")
-        await onRefresh()
-      } catch (err) {
-        flash(`光学参数设置失败：${err instanceof Error ? err.message : err}`)
+        await p
       } finally {
-        setOpticsBusy(false)
+        if (inFlightPatchRef.current === p) {
+          inFlightPatchRef.current = null
+        }
       }
     },
     [token, flash, onRefresh]
@@ -73,7 +78,9 @@ export function CameraOpticsCard({
         opticsCommitTimerRef.current = null
         if (Object.keys(pending).length > 0) {
           void submitOpticsPatch({ ...pending, lock_3a: true }, true).finally(() => {
-            setDraftOptics({})
+            if (!isDraggingRef.current) {
+              setDraftOptics({})
+            }
           })
         }
       }, 180)
@@ -82,6 +89,7 @@ export function CameraOpticsCard({
   )
 
   const flushOpticsSliderPatch = useCallback(() => {
+    isDraggingRef.current = false
     if (opticsCommitTimerRef.current !== null) {
       window.clearTimeout(opticsCommitTimerRef.current)
       opticsCommitTimerRef.current = null
@@ -90,10 +98,41 @@ export function CameraOpticsCard({
     opticsPendingPatchRef.current = {}
     if (Object.keys(pending).length > 0) {
       void submitOpticsPatch({ ...pending, lock_3a: true }, true).finally(() => {
-        setDraftOptics({})
+        if (!isDraggingRef.current) {
+          setDraftOptics({})
+        }
       })
+    } else if (inFlightPatchRef.current) {
+      void inFlightPatchRef.current.finally(() => {
+        if (!isDraggingRef.current) {
+          setDraftOptics({})
+        }
+      })
+    } else {
+      setDraftOptics({})
     }
   }, [submitOpticsPatch])
+
+  const startOpticsSliderDrag = useCallback(() => {
+    isDraggingRef.current = true
+  }, [])
+
+  useEffect(() => {
+    const onWindowRelease = () => {
+      if (isDraggingRef.current) {
+        flushOpticsSliderPatch()
+      }
+    }
+    window.addEventListener("pointerup", onWindowRelease)
+    window.addEventListener("pointercancel", onWindowRelease)
+    return () => {
+      window.removeEventListener("pointerup", onWindowRelease)
+      window.removeEventListener("pointercancel", onWindowRelease)
+      if (opticsCommitTimerRef.current !== null) {
+        window.clearTimeout(opticsCommitTimerRef.current)
+      }
+    }
+  }, [flushOpticsSliderPatch])
 
   const handleAutoCalibrate = useCallback(async () => {
     if (!token) {
@@ -114,20 +153,31 @@ export function CameraOpticsCard({
 
   const optics: Data = state.camera_optics && typeof state.camera_optics === "object" ? state.camera_optics : {}
   const hw3a: Data = state.hardware_3a && typeof state.hardware_3a === "object" ? state.hardware_3a : {}
+  const cameraOnline = state.camera_status === "ONLINE"
   const autoCalibrating = Boolean(optics.auto_calibrating ?? hw3a.auto_calibrating)
   const lock3a = optics.lock_3a !== false
-  const backlightOff = Number(optics.backlight_comp ?? 0) === 0
-  const liveExp =
-    typeof hw3a.exposure?.value === "number" ? Number(hw3a.exposure.value) : Number(optics.exposure ?? -7)
-  const liveGain = typeof hw3a.gain?.value === "number" ? Number(hw3a.gain.value) : Number(optics.gain ?? 0)
-  const liveFocusRaw = typeof hw3a.focus?.value === "number" ? Number(hw3a.focus.value) : Number(optics.focus ?? 35)
-  const liveFocus = liveFocusRaw >= 0 ? liveFocusRaw : 35
+  const backlightOff = (toFiniteNumber(optics.backlight_comp) ?? 0) === 0
+  const hwExp = toFiniteNumber(hw3a.exposure?.value)
+  const optExp = toFiniteNumber(optics.exposure)
+  const liveExp = hwExp ?? optExp
+  const hwGain = toFiniteNumber(hw3a.gain?.value)
+  const optGain = toFiniteNumber(optics.gain)
+  const liveGain = hwGain ?? optGain
+  const hwFocus = toFiniteNumber(hw3a.focus?.value)
+  const optFocus = toFiniteNumber(optics.focus)
+  const liveFocusRaw = hwFocus ?? optFocus
+
+  const expDisplay = !cameraOnline || liveExp === null || liveExp === -1 ? "—" : `${liveExp.toFixed(0)} EV`
+  const gainDisplay = !cameraOnline || liveGain === null || liveGain < 0 ? "—" : liveGain.toFixed(0)
+  const focusDisplay = !cameraOnline || liveFocusRaw === null || liveFocusRaw < 0 ? "—" : liveFocusRaw.toFixed(0)
+
   const expVal =
-    draftOptics.exposure ?? (Number.isFinite(Number(optics.exposure)) ? Number(optics.exposure) : liveExp)
-  const gainVal = draftOptics.gain ?? (Number.isFinite(Number(optics.gain)) ? Number(optics.gain) : liveGain)
+    draftOptics.exposure ?? (optExp !== null && optExp <= -2 ? optExp : liveExp !== null && liveExp <= -2 ? liveExp : -7)
+  const gainVal =
+    draftOptics.gain ?? (optGain !== null && optGain >= 0 ? optGain : liveGain !== null && liveGain >= 0 ? liveGain : 0)
   const focusVal =
     draftOptics.focus ??
-    (Number.isFinite(Number(optics.focus)) && Number(optics.focus) >= 0 ? Number(optics.focus) : liveFocus)
+    (optFocus !== null && optFocus >= 0 ? optFocus : liveFocusRaw !== null && liveFocusRaw >= 0 ? liveFocusRaw : 35)
 
   return (
     <section className="inspector-section">
@@ -148,7 +198,7 @@ export function CameraOpticsCard({
       <div className="optics-panel">
         <div className="optics-meta">
           <span className="mono">
-            {`曝光 ${liveExp.toFixed(0)} EV · 增益 ${liveGain.toFixed(0)} · 焦距 ${liveFocus.toFixed(0)}`}
+            {`曝光 ${expDisplay} · 增益 ${gainDisplay} · 焦距 ${focusDisplay}`}
           </span>
           <span className={`tag ${autoCalibrating ? "warn" : lock3a ? "pass" : "plain"}`}>
             {autoCalibrating ? "校准中…" : lock3a ? "已锁 3A" : "自动 3A"}
@@ -216,9 +266,13 @@ export function CameraOpticsCard({
                     step={1}
                     value={Math.max(-11, Math.min(-2, Math.round(expVal)))}
                     className="optics-range"
+                    onPointerDown={startOpticsSliderDrag}
                     onChange={(e) => queueOpticsSliderPatch("exposure", Number(e.target.value))}
                     onPointerUp={flushOpticsSliderPatch}
-                    onKeyUp={flushOpticsSliderPatch}
+                    onPointerCancel={flushOpticsSliderPatch}
+                    onKeyUp={(e) => {
+                      if (isRangeCommitKey(e.key)) flushOpticsSliderPatch()
+                    }}
                     onBlur={flushOpticsSliderPatch}
                   />
                 </div>
@@ -235,9 +289,13 @@ export function CameraOpticsCard({
                     step={8}
                     value={Math.max(0, Math.min(255, Math.round(gainVal)))}
                     className="optics-range"
+                    onPointerDown={startOpticsSliderDrag}
                     onChange={(e) => queueOpticsSliderPatch("gain", Number(e.target.value))}
                     onPointerUp={flushOpticsSliderPatch}
-                    onKeyUp={flushOpticsSliderPatch}
+                    onPointerCancel={flushOpticsSliderPatch}
+                    onKeyUp={(e) => {
+                      if (isRangeCommitKey(e.key)) flushOpticsSliderPatch()
+                    }}
                     onBlur={flushOpticsSliderPatch}
                   />
                 </div>
@@ -254,9 +312,13 @@ export function CameraOpticsCard({
                     step={5}
                     value={Math.max(0, Math.min(255, Math.round(focusVal)))}
                     className="optics-range"
+                    onPointerDown={startOpticsSliderDrag}
                     onChange={(e) => queueOpticsSliderPatch("focus", Number(e.target.value))}
                     onPointerUp={flushOpticsSliderPatch}
-                    onKeyUp={flushOpticsSliderPatch}
+                    onPointerCancel={flushOpticsSliderPatch}
+                    onKeyUp={(e) => {
+                      if (isRangeCommitKey(e.key)) flushOpticsSliderPatch()
+                    }}
                     onBlur={flushOpticsSliderPatch}
                   />
                 </div>

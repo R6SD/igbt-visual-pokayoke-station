@@ -13,8 +13,8 @@ import {
   type AutoCaptureLabel,
   type AutoCaptureState,
   type ConfirmDialogState,
-  type EngineerStep,
-  type RecordsSettingsTab,
+  type EngineerModule,
+  type EngineerSubTab,
   type SampleLabel,
 } from "@/types/station"
 
@@ -33,7 +33,7 @@ export function CollectInspectorCards({
   onConfirm,
   onRequestClearAllSamples,
   onSamplesMutated,
-  onGoStep,
+  onNavigate,
 }: {
   mode: "monitor" | "collect"
   state: Data
@@ -49,7 +49,7 @@ export function CollectInspectorCards({
   onConfirm: (dialog: ConfirmDialogState) => void
   onRequestClearAllSamples: () => void
   onSamplesMutated: () => void
-  onGoStep: (step: EngineerStep, subTab?: RecordsSettingsTab) => void
+  onNavigate: (module: EngineerModule, subTab?: EngineerSubTab) => void
 }) {
   const [pipeColor, setPipeColor] = useState<"yellow" | "blue">("yellow")
   const [tubeGroup, setTubeGroup] = useState("T01")
@@ -73,6 +73,7 @@ export function CollectInspectorCards({
   const previewUrlRef = useRef("")
 
   const [file, setFile] = useState<File | null>(null)
+  const evidenceFileInputRef = useRef<HTMLInputElement | null>(null)
   const [cycle, setCycle] = useState("")
   const [kind, setKind] = useState("initial_label")
   const [label, setLabel] = useState("complete")
@@ -289,6 +290,7 @@ export function CollectInspectorCards({
       )
       flash(`已归档至 ${targetCycle}`)
       setFile(null)
+      if (evidenceFileInputRef.current) evidenceFileInputRef.current.value = ""
       await onRefresh()
       void onStorageChanged()
     } catch (err) {
@@ -313,7 +315,7 @@ export function CollectInspectorCards({
               <Sparkles size={14} aria-hidden="true" />
               {bootstrapping ? "生成中…" : "演示集"}
             </button>
-            <button type="button" className="btn sm" onClick={() => onGoStep("train")}>
+            <button type="button" className="btn sm" onClick={() => onNavigate("ai_studio", "train")}>
               <Cpu size={14} aria-hidden="true" />
               去训练
             </button>
@@ -553,6 +555,7 @@ export function CollectInspectorCards({
             <label htmlFor="evidence-upload-file">证据图片</label>
             <Input
               id="evidence-upload-file"
+              ref={evidenceFileInputRef}
               type="file"
               accept="image/jpeg,image/png"
               onChange={(e) => setFile(e.target.files?.[0] || null)}

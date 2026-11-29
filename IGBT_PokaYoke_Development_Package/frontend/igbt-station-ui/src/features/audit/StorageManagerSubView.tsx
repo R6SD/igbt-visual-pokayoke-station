@@ -4,9 +4,10 @@ import { dateTimeOf, fmt, type Data } from "@/lib/station"
 import {
   getClassCounts,
   sampleClassDefs,
+  type AuditTab,
   type ConfirmDialogState,
-  type EngineerStep,
-  type RecordsSettingsTab,
+  type EngineerModule,
+  type EngineerSubTab,
 } from "@/types/station"
 
 export function StorageManagerSubView({
@@ -24,7 +25,7 @@ export function StorageManagerSubView({
   onRefreshStorage,
   onClearSelectedCycle,
   onChangeSubTab,
-  onGoStep,
+  onNavigate,
 }: {
   state: Data
   models: Data[]
@@ -39,8 +40,8 @@ export function StorageManagerSubView({
   onSaved: () => Promise<void>
   onRefreshStorage: () => void
   onClearSelectedCycle: () => void
-  onChangeSubTab: (tab: RecordsSettingsTab) => void
-  onGoStep: (step: EngineerStep, subTab?: RecordsSettingsTab) => void
+  onChangeSubTab: (tab: AuditTab) => void
+  onNavigate: (module: EngineerModule, subTab?: EngineerSubTab) => void
 }) {
   const bdb = storageOverview?.business_db || {}
   const tables = bdb.tables || {}
@@ -263,10 +264,10 @@ export function StorageManagerSubView({
           </div>
 
           <footer className="storage-card-foot">
-            <button type="button" className="btn ghost sm" onClick={() => onGoStep("collect")}>
+            <button type="button" className="btn ghost sm" onClick={() => onNavigate("ai_studio", "collect")}>
               采集标注
             </button>
-            <button type="button" className="btn sm" onClick={() => onGoStep("train")}>
+            <button type="button" className="btn sm" onClick={() => onNavigate("ai_studio", "train")}>
               训练部署
             </button>
           </footer>

@@ -1,5 +1,6 @@
 import { useState } from "react"
 import { AlertTriangle, Lock, ShieldAlert, Unlock } from "lucide-react"
+import { formatApiDetail, handleUnauthorizedResponse } from "@/api/stationClient"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { reasonOf } from "@/lib/station"
@@ -73,8 +74,8 @@ export function MesRecallOverlay({
       })
       const payload = (await res.json().catch(() => ({}))) as Record<string, unknown>
       if (!res.ok) {
-        const detail = typeof payload.detail === "string" && payload.detail ? payload.detail : `HTTP ${res.status}`
-        throw new Error(detail)
+        handleUnauthorizedResponse("/api/mes/recall/unlock", res.status, Boolean(adminToken))
+        throw new Error(formatApiDetail(payload.detail ?? payload.message, `HTTP ${res.status}`))
       }
       setComment("")
       flash("MES 批次追回硬锁已解除并写入 SHA-256 审计链")
@@ -209,7 +210,7 @@ export function MesRecallOverlay({
                   <SelectTrigger id="mes-recall-role" style={{ fontSize: 16, fontWeight: 400 }}>
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent>
+                  <SelectContent className="z-[80]" style={{ zIndex: 80 }}>
                     <SelectItem value="QE">质量工程师 (QE)</SelectItem>
                     <SelectItem value="ENGINEER">产线工程师 (ENGINEER)</SelectItem>
                   </SelectContent>

@@ -161,6 +161,11 @@ function SnapshotModalBody({ item, onClose }: { item: FilmstripItem; onClose: ()
   const [mediaMode, setMediaMode] = useState<"image" | "video">(
     item.videoUrl && !item.url ? "video" : "image"
   )
+  const isMkv =
+    item.videoContainer === "mkv" ||
+    item.videoMimeType === "video/x-matroska" ||
+    Boolean(item.videoUrl && /\.mkv(?:[?#]|$)/i.test(item.videoUrl))
+  const videoExt = isMkv ? "mkv" : "mp4"
 
   return (
     <Dialog.Portal>
@@ -211,7 +216,7 @@ function SnapshotModalBody({ item, onClose }: { item: FilmstripItem; onClose: ()
               </div>
               <a
                 href={item.videoUrl}
-                download={`${item.cycleId}.mp4`}
+                download={`${item.cycleId}.${videoExt}`}
                 className="btn ghost sm"
               >
                 <Download size={14} aria-hidden="true" />

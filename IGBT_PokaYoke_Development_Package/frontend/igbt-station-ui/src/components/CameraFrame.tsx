@@ -11,6 +11,8 @@ interface CameraFrameProps {
   shutterKey?: number
   focusLocked?: boolean
   showTicks?: boolean
+  streamPaused?: boolean
+  recoveryKey?: string | number | boolean
 }
 
 const STREAM_RETRY_MS = 3000
@@ -103,6 +105,8 @@ export function CameraFrame({
   shutterKey = 0,
   focusLocked = false,
   showTicks = true,
+  streamPaused = false,
+  recoveryKey,
 }: CameraFrameProps) {
   const captionEntries = captions
     ? (Object.keys(captions) as (keyof typeof captions)[]).filter((k) => Boolean(captions[k]))
@@ -110,9 +114,9 @@ export function CameraFrame({
 
   return (
     <div className={`frame ${fill ? "frame-fill" : ""}`}>
-      {src ? (
+      {!streamPaused && src ? (
         <CameraFrameImage
-          key={src}
+          key={`${src}:${String(recoveryKey ?? "")}`}
           src={src}
           alt={alt}
           errorTitle={errorTitle}
@@ -124,7 +128,7 @@ export function CameraFrame({
         <>
           <div className="frame-empty">
             <div className="crosshair" aria-hidden="true" />
-            <b>{emptyTitle}</b>
+            <b>{streamPaused ? "点检遮罩开启 · 后台画面已暂停" : emptyTitle}</b>
           </div>
           {showTicks && <div className="ticks" aria-hidden="true" />}
         </>

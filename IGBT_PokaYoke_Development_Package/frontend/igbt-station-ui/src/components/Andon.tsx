@@ -10,11 +10,12 @@ interface AndonProps {
 export function Andon({ state, compact, meta, guide }: AndonProps) {
   const outcome = deriveOutcome(state)
   const v = verdictOf(outcome)
-  const g = guide ?? guidanceFor(state)
+  const g = guide ?? guidanceFor(state, state.c_absent_duration_ms)
 
   return (
     <section className={`andon ${v.tone} ${compact ? "compact" : ""}`} aria-label="工位判定状态">
       <div className="andon-live" aria-live="polite" aria-atomic="true">
+        <span className="andon-accent-bar" aria-hidden="true" />
         <div className="andon-word">
           <strong>{v.word}</strong>
         </div>

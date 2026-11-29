@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { Crosshair, FlipHorizontal2, Upload } from "lucide-react"
+import { Crosshair, FlipHorizontal2, Save, Upload } from "lucide-react"
 import { api } from "@/api/stationClient"
 import tubeBlueImg from "@/assets/showcase/tube-blue.jpg"
 import tubeYellowImg from "@/assets/showcase/tube-yellow.jpg"
 import { Input } from "@/components/ui/input"
-import { EvidencePolicyCard } from "@/features/settings/EvidencePolicyCard"
-import { dateTimeOf, type Data } from "@/lib/station"
+import { buildSafeConfigPayload, type Data } from "@/lib/station"
 import {
   DEFAULT_CAMERA_HEIGHT,
   DEFAULT_CAMERA_WIDTH,
@@ -15,12 +14,13 @@ import {
   roiLabels,
   roiNames,
   thresholdFields,
+  type EngineerModule,
+  type EngineerSubTab,
 } from "@/types/station"
 
-export function SettingsSubView({
+export function CalibrationBench({
   state,
   config,
-  history,
   token,
   mirrorHorizontal,
   togglingMirror,
@@ -28,81 +28,80 @@ export function SettingsSubView({
   onSaved,
   onToggleAuxRois,
   onToggleMirror,
-  onSwitchWorkMode,
+  onNavigate,
 }: {
   state: Data
   config: Data
-  history: Data[]
   token: string
   mirrorHorizontal: boolean
   togglingMirror: boolean
   flash: (s: string) => void
-  onSaved: () => void
+  onSaved: () => void | Promise<void>
   onToggleAuxRois: (show: boolean) => void
   onToggleMirror: (mirror: boolean) => void
-  onSwitchWorkMode: (mode: "debug" | "strict") => void
+  onNavigate: (module: EngineerModule, subTab?: EngineerSubTab) => void
 }) {
   const [rois, setRois] = useState<Data>(() =>
     config.rois && Object.keys(config.rois).length > 0 ? config.rois : defaultStandardRois
   )
-  const [width, setWidth] = useState(String(config.camera_width || DEFAULT_CAMERA_WIDTH))
-  const [height, setHeight] = useState(String(config.camera_height || DEFAULT_CAMERA_HEIGHT))
-  const [device, setDevice] = useState(config.camera_device_id || "CAM_0")
   const [both, setBoth] = useState(config.camera_covers_both_ends !== false)
   const [thresholds, setThresholds] = useState<Data>(config.thresholds || {})
   const [target, setTarget] = useState(roiNames[0])
   const [image, setImage] = useState<HTMLImageElement | null>(null)
   const [drag, setDrag] = useState<[number, number] | null>(null)
-  const [canvasSize, setCanvasSize] = useState<[number, number]>([DEFAULT_CAMERA_WIDTH, DEFAULT_CAMERA_HEIGHT])
+  const [dragCurrent, setDragCurrent] = useState<[number, number] | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [canvasSize, setCanvasSize] = useState<[number, number]>([
+    Number(config.camera_width || state.camera_width) || DEFAULT_CAMERA_WIDTH,
+    Number(config.camera_height || state.camera_height) || DEFAULT_CAMERA_HEIGHT,
+  ])
   const canvasRefElem = useRef<HTMLCanvasElement | null>(null)
+  const dirtyRef = useRef(false)
 
   const activeRois = both ? roiNames : roiNames.slice(0, 3)
+  const effectiveTarget = activeRois.includes(target) ? target : "label_roi"
   const showAux = Boolean(state.show_auxiliary_rois)
-  const workMode = state.work_mode === "strict" ? "strict" : "debug"
-  const debugBypassRr = state.red_rabbit?.debug_bypass_enabled !== false
-  const [togglingBypass, setTogglingBypass] = useState(false)
+  const boundCamId = String(
+    config.camera_device_id || state.camera_device_path || state.camera_device_id || "CAM_STATION_01"
+  )
+  const boundCamW = Number(config.camera_width || state.camera_width) || DEFAULT_CAMERA_WIDTH
+  const boundCamH = Number(config.camera_height || state.camera_height) || DEFAULT_CAMERA_HEIGHT
 
-  const toggleDebugBypassRr = async () => {
-    setTogglingBypass(true)
-    try {
-      const next = !debugBypassRr
-      await api<Data>(
-        "/api/red_rabbit/debug_bypass",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled: next }),
-        },
-        token
-      )
-      flash(next ? "桌面调试免首检已开启（仅产线严格模式强制弹出）" : "已关闭桌面调试免首检")
-      await onSaved()
-    } catch (err) {
-      flash(`切换失败：${err instanceof Error ? err.message : String(err)}`)
-    } finally {
-      setTogglingBypass(false)
-    }
-  }
+  useEffect(() => {
+    if (dirtyRef.current) return
+    const nextRois = config.rois && Object.keys(config.rois).length > 0 ? config.rois : defaultStandardRois
+    const nextBoth = config.camera_covers_both_ends !== false
+    const nextThresholds = config.thresholds || {}
+    setRois((prev: Data) => (JSON.stringify(prev) === JSON.stringify(nextRois) ? prev : nextRois))
+    setBoth((prev) => (prev === nextBoth ? prev : nextBoth))
+    setThresholds((prev: Data) =>
+      JSON.stringify(prev) === JSON.stringify(nextThresholds) ? prev : nextThresholds
+    )
+  }, [config])
 
-  const loadPresetFrame = useCallback((src: string) => {
-    const im = new Image()
-    im.onload = () => {
-      setImage(im)
-      setCanvasSize([im.naturalWidth || DEFAULT_CAMERA_WIDTH, im.naturalHeight || DEFAULT_CAMERA_HEIGHT])
-    }
-    im.src = src
-  }, [])
+  const loadPresetFrame = useCallback(
+    (src: string, onFail?: () => void) => {
+      const im = new Image()
+      im.onload = () => {
+        setImage(im)
+        setCanvasSize([im.naturalWidth || DEFAULT_CAMERA_WIDTH, im.naturalHeight || DEFAULT_CAMERA_HEIGHT])
+      }
+      im.onerror = () => {
+        if (onFail) {
+          onFail()
+        } else {
+          flash("相机当前离线，无法获取实时帧")
+        }
+      }
+      im.src = src
+    },
+    [flash]
+  )
 
   const prevMirrorRef = useRef<boolean>(mirrorHorizontal)
 
   useEffect(() => {
-    const im = new Image()
-    im.onload = () => {
-      setImage(im)
-      setCanvasSize([im.naturalWidth || DEFAULT_CAMERA_WIDTH, im.naturalHeight || DEFAULT_CAMERA_HEIGHT])
-    }
-    im.onerror = () => loadPresetFrame(tubeYellowImg)
-    im.src = `/api/camera/frame.jpg?t=${Date.now()}`
+    loadPresetFrame(`/api/camera/frame.jpg?t=${Date.now()}`, () => loadPresetFrame(tubeYellowImg))
   }, [loadPresetFrame])
 
   useEffect(() => {
@@ -124,14 +123,15 @@ export function SettingsSubView({
     const u = Math.max(1, W / 960)
 
     ctx.clearRect(0, 0, W, H)
-    ctx.fillStyle = "#14171c"
+    ctx.fillStyle = "#0b0f14"
     ctx.fillRect(0, 0, W, H)
 
     if (image) {
       ctx.drawImage(image, 0, 0, W, H)
     }
 
-    Object.entries(rois).forEach(([k, b]: [string, unknown]) => {
+    activeRois.forEach((k) => {
+      const b = rois[k]
       if (!Array.isArray(b) || b.length !== 4) return
       const coords = b.map(Number)
       const i = roiNames.indexOf(k)
@@ -140,7 +140,7 @@ export function SettingsSubView({
       const ry = coords[1] * H
       const rw = (coords[2] - coords[0]) * W
       const rh = (coords[3] - coords[1]) * H
-      const on = target === k
+      const on = effectiveTarget === k
 
       ctx.fillStyle = `${color}${on ? "26" : "14"}`
       ctx.fillRect(rx, ry, rw, rh)
@@ -156,10 +156,26 @@ export function SettingsSubView({
       const boxH = 24
       ctx.fillStyle = color
       ctx.fillRect(rx, ry - boxH < 0 ? ry : ry - boxH, tw, boxH)
-      ctx.fillStyle = "#fff"
+      ctx.fillStyle = "#ffffff"
       ctx.fillText(text, rx + 8, (ry - boxH < 0 ? ry : ry - boxH) + 18)
     })
-  }, [rois, image, target, canvasSize])
+
+    if (drag && dragCurrent) {
+      const x1 = Math.min(drag[0], dragCurrent[0]) * W
+      const y1 = Math.min(drag[1], dragCurrent[1]) * H
+      const x2 = Math.max(drag[0], dragCurrent[0]) * W
+      const y2 = Math.max(drag[1], dragCurrent[1]) * H
+      const i = roiNames.indexOf(effectiveTarget)
+      const color = roiColors[i < 0 ? 0 : i]
+      ctx.fillStyle = `${color}33`
+      ctx.fillRect(x1, y1, x2 - x1, y2 - y1)
+      ctx.strokeStyle = color
+      ctx.lineWidth = 2.5 * u
+      ctx.setLineDash([4 * u, 4 * u])
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1)
+      ctx.setLineDash([])
+    }
+  }, [rois, image, effectiveTarget, canvasSize, activeRois, drag, dragCurrent])
 
   const point = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const r = e.currentTarget.getBoundingClientRect()
@@ -192,27 +208,32 @@ export function SettingsSubView({
     if (invalidRois.length > 0) {
       return flash(`区域无效：${invalidRois.map((k) => roiLabels[k]).join("、")}`)
     }
+    setSaving(true)
     try {
+      const payload = buildSafeConfigPayload(config, {
+        camera_device_id: boundCamId,
+        camera_width: boundCamW,
+        camera_height: boundCamH,
+        camera_covers_both_ends: both,
+        rois: Object.fromEntries(Object.entries(rois).filter(([k]) => required.includes(k))),
+        thresholds,
+      })
       await api(
         "/api/config",
         {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            camera_device_id: device || "CAM_DEFAULT",
-            camera_width: Number(width) || DEFAULT_CAMERA_WIDTH,
-            camera_height: Number(height) || DEFAULT_CAMERA_HEIGHT,
-            camera_covers_both_ends: both,
-            rois: Object.fromEntries(Object.entries(rois).filter(([k]) => required.includes(k))),
-            thresholds,
-          }),
+          body: JSON.stringify(payload),
         },
         token
       )
-      flash("参数已保存")
-      onSaved()
+      dirtyRef.current = false
+      flash("五区标定与光学阈值已保存")
+      await onSaved()
     } catch (e) {
-      flash(`保存失败：${e instanceof Error ? e.message : e}`)
+      flash(`保存失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -221,7 +242,7 @@ export function SettingsSubView({
       <section className="studio-canvas" aria-label="五区标定画布">
         <header className="studio-canvas-bar">
           <h2>五区标定</h2>
-          <span className="sub">{roiLabels[target]}</span>
+          <span className="sub">当前选中：{roiLabels[effectiveTarget]}</span>
           <div className="right">
             <button
               type="button"
@@ -240,20 +261,24 @@ export function SettingsSubView({
               type="button"
               className="btn ghost sm"
               onClick={() => {
+                dirtyRef.current = true
                 setBoth(true)
                 setRois(defaultStandardRois)
               }}
             >
               重置
             </button>
-            <label htmlFor="settings-roi-image" className="btn ghost sm file-btn">
+            <label htmlFor="calibrate-roi-image" className="btn ghost sm file-btn">
               <Upload size={14} aria-hidden="true" />
               载入
               <input
-                id="settings-roi-image"
+                id="calibrate-roi-image"
                 type="file"
                 accept="image/*"
-                onChange={(e) => loadImage(e.target.files?.[0])}
+                onChange={(e) => {
+                  loadImage(e.target.files?.[0])
+                  e.currentTarget.value = ""
+                }}
               />
             </label>
           </div>
@@ -268,7 +293,13 @@ export function SettingsSubView({
               onPointerDown={(e) => {
                 if (!image) return flash("请先载入参考帧")
                 e.currentTarget.setPointerCapture(e.pointerId)
-                setDrag(point(e))
+                const p = point(e)
+                setDrag(p)
+                setDragCurrent(p)
+              }}
+              onPointerMove={(e) => {
+                if (!drag) return
+                setDragCurrent(point(e))
               }}
               onPointerUp={(e) => {
                 if (!drag) return
@@ -280,20 +311,25 @@ export function SettingsSubView({
                   Math.max(drag[1], p[1]),
                 ]
                 setDrag(null)
+                setDragCurrent(null)
                 if (!isValidRoiBox(box)) {
                   flash("选区过小")
                   return
                 }
-                setRois((r: Data) => ({ ...r, [target]: box }))
+                dirtyRef.current = true
+                setRois((r: Data) => ({ ...r, [effectiveTarget]: box }))
               }}
-              onPointerCancel={() => setDrag(null)}
+              onPointerCancel={() => {
+                setDrag(null)
+                setDragCurrent(null)
+              }}
             />
           </div>
         </div>
 
         <div className="roi-bar" aria-label="选择标定区">
           {activeRois.map((r, i) => (
-            <button key={r} type="button" className={target === r ? "on" : ""} onClick={() => setTarget(r)}>
+            <button key={r} type="button" className={effectiveTarget === r ? "on" : ""} onClick={() => setTarget(r)}>
               <div className="roi-bar-top">
                 <i style={{ background: roiColors[i] }} />
                 <span>{roiLabels[r]}</span>
@@ -306,15 +342,22 @@ export function SettingsSubView({
         </div>
       </section>
 
-      <aside className="studio-inspector" aria-label="参数设置栏">
+      <aside className="studio-inspector" aria-label="标定与光学阈值栏">
         <div className="studio-inspector-scroll-wrap">
           <div className="studio-inspector-body">
             <section className="inspector-section">
               <div className="inspector-section-head">
-                <h3>画面与模式</h3>
-                <button type="button" className="btn sm" onClick={() => void save()}>
-                  保存
-                </button>
+                <h3>标定与视角</h3>
+                <span className="tag plain mono">
+                  {config.roi_config_version && config.roi_config_version !== "ROI_UNCALIBRATED"
+                    ? String(config.roi_config_version)
+                    : "未标定"}
+                </span>
+              </div>
+
+              <div className="evidence-hint-row">
+                <span>当前绑定相机：{String(state.camera_name || "待识别")}</span>
+                <span className="mono">{`${boundCamW} × ${boundCamH}`}</span>
               </div>
 
               <div className="toggle-row">
@@ -356,42 +399,29 @@ export function SettingsSubView({
                 </button>
               </div>
 
-              <div className="sim-bar" style={{ width: "100%", display: "grid", gridTemplateColumns: "1fr 1fr" }}>
-                <button
-                  type="button"
-                  className={`sim-btn ${workMode === "debug" ? "busy" : ""}`}
-                  onClick={() => onSwitchWorkMode("debug")}
-                >
-                  桌面调试
-                </button>
-                <button
-                  type="button"
-                  className={`sim-btn ${workMode === "strict" ? "busy" : ""}`}
-                  onClick={() => onSwitchWorkMode("strict")}
-                >
-                  车间严格
-                </button>
-              </div>
+              <label className="check">
+                <input
+                  type="checkbox"
+                  checked={both}
+                  onChange={(e) => {
+                    const checked = e.target.checked
+                    dirtyRef.current = true
+                    setBoth(checked)
+                    if (!checked && !roiNames.slice(0, 3).includes(target)) {
+                      setTarget("label_roi")
+                    }
+                  }}
+                />
+                双端覆盖（同时标定左右握持区）
+              </label>
 
-              <div className="toggle-row">
-                <div className="toggle-copy">
-                  <b>桌面调试免首检</b>
-                </div>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={debugBypassRr}
-                  aria-label="桌面调试免首检开关"
-                  disabled={togglingBypass}
-                  className={`studio-switch ${debugBypassRr ? "on" : ""}`}
-                  onClick={() => void toggleDebugBypassRr()}
-                >
-                  <span className="studio-switch-thumb" />
-                </button>
-              </div>
-              <div className="evidence-hint-row">
-                <span>仅在「桌面调试」模式跳过开机红兔首检，切回「车间严格」立即强制弹出</span>
-              </div>
+              <button
+                type="button"
+                className="btn ghost sm block"
+                onClick={() => onNavigate("settings", "camera")}
+              >
+                切换相机硬件或分辨率
+              </button>
             </section>
 
             <section className="inspector-section">
@@ -408,91 +438,22 @@ export function SettingsSubView({
                       step={step}
                       value={thresholds[key] ?? ""}
                       placeholder="默认"
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        dirtyRef.current = true
                         setThresholds((t: Data) => ({
                           ...t,
                           [key]: e.target.value === "" ? null : Number(e.target.value),
                         }))
-                      }
+                      }}
                     />
                   </div>
                 ))}
               </div>
-            </section>
-
-            <section className="inspector-section">
-              <div className="inspector-section-head">
-                <h3>相机规格</h3>
-                <span className="tag plain mono">720P · 25 FPS</span>
-              </div>
-              <div className="field">
-                <label htmlFor="settings-camera-device">设备编号</label>
-                <Input
-                  id="settings-camera-device"
-                  value={device}
-                  placeholder="如C0"
-                  onChange={(e) => setDevice(e.target.value)}
-                  className="mono"
-                />
-              </div>
-              <div className="grid grid-cols-2 gap-4">
-                <div className="field">
-                  <label htmlFor="settings-camera-width">画面宽度</label>
-                  <Input
-                    id="settings-camera-width"
-                    type="number"
-                    value={width}
-                    placeholder="1280"
-                    onChange={(e) => setWidth(e.target.value)}
-                    className="mono"
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="settings-camera-height">画面高度</label>
-                  <Input
-                    id="settings-camera-height"
-                    type="number"
-                    value={height}
-                    placeholder="720"
-                    onChange={(e) => setHeight(e.target.value)}
-                    className="mono"
-                  />
-                </div>
-              </div>
-              <label className="check">
-                <input type="checkbox" checked={both} onChange={(e) => setBoth(e.target.checked)} />
-                双端覆盖
-              </label>
-              <button type="button" className="btn block" onClick={() => void save()}>
-                保存配置
+              <button type="button" className="btn block" disabled={saving} onClick={() => void save()}>
+                <Save size={16} aria-hidden="true" />
+                {saving ? "保存中…" : "保存标定与阈值"}
               </button>
             </section>
-
-            <EvidencePolicyCard token={token} flash={flash} onSaved={onSaved} />
-
-            <details className="inspector-group">
-              <summary>
-                <span>版本历史</span>
-                <span className="mono">{history.length}</span>
-              </summary>
-              <div className="inspector-group-body">
-                {history.length ? (
-                  <ol className="timeline">
-                    {history.slice(0, 10).map((h) => (
-                      <li key={h.config_version}>
-                        <div className="row-main">
-                          <b className="mono">#{h.config_version}</b>
-                          <span className="mono">{h.roi_config_version}</span>
-                        </div>
-                        <time>{dateTimeOf(h.created_at_utc)}</time>
-                      </li>
-                    ))}
-                  </ol>
-                ) : (
-                  <div className="empty">暂无历史</div>
-                )}
-              </div>
-            </details>
           </div>
         </div>
       </aside>

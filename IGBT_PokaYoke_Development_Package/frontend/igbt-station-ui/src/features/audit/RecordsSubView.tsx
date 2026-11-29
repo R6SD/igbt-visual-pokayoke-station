@@ -1,4 +1,5 @@
 import { useState } from "react"
+import { useAutoAnimate } from "@formkit/auto-animate/react"
 import { AlertTriangle, RefreshCw } from "lucide-react"
 import { api } from "@/api/stationClient"
 import { Filmstrip, type FilmstripItem } from "@/components/Filmstrip"
@@ -42,6 +43,7 @@ export function RecordsSubView({
   onSaved: () => Promise<void>
 }) {
   const [filter, setFilter] = useState<CycleFilter>("ALL")
+  const [tbodyRef] = useAutoAnimate<HTMLTableSectionElement>()
 
   const filteredCycles = cycles.filter((c) => {
     if (filter === "ALL") return true
@@ -112,7 +114,7 @@ export function RecordsSubView({
                   <th>操作</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody ref={tbodyRef}>
                 {filteredCycles.length ? (
                   filteredCycles.map((row) => {
                     const imageEv = evidence.find((e) => e.cycle_id === row.cycle_id && e.kind !== "anomaly_video")
@@ -150,6 +152,9 @@ export function RecordsSubView({
                                   url: imageEv?.url,
                                   videoUrl: videoEv?.url,
                                   videoCodec: typeof vMeta?.video_codec === "string" ? vMeta.video_codec : undefined,
+                                  videoContainer:
+                                    typeof vMeta?.video_container === "string" ? vMeta.video_container : undefined,
+                                  videoMimeType: typeof videoEv?.mime_type === "string" ? videoEv.mime_type : undefined,
                                   videoFps: typeof vMeta?.video_fps === "number" ? vMeta.video_fps : undefined,
                                   videoSizeBytes:
                                     typeof vMeta?.size_bytes === "number" ? vMeta.size_bytes : undefined,

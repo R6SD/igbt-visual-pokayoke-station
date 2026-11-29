@@ -141,10 +141,10 @@
 }
 
 .sc-hero {
-  min-height: min(calc(100svh - 64px), 820px);
+  min-height: auto;
   display: flex;
-  align-items: center;
-  padding: 64px 0;
+  align-items: flex-start;
+  padding: 48px 0;
 }
 .sc-hero-grid {
   display: grid;

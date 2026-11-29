@@ -1,21 +1,70 @@
 import {
   Camera,
   ClipboardList,
+  Clock,
   Cpu,
   Database,
+  Globe,
   HardDrive,
+  Inbox,
   Server,
+  ShieldCheck,
   Sliders,
+  Video,
 } from "lucide-react"
 import type { Data } from "@/lib/station"
 
 export type Role = "operator" | "engineer"
-export type EngineerStep = "monitor" | "collect" | "train" | "records_settings"
-export type RecordsSettingsTab = "records" | "storage" | "mes" | "settings"
+export type EngineerModule = "monitor" | "ai_studio" | "audit" | "settings"
+export type MonitorInspectorTab = "runtime" | "optics"
+export type AiStudioTab = "collect" | "inbox" | "train"
+export type AuditTab = "records" | "mes" | "storage"
+export type SettingsCategory = "camera" | "station_network" | "evidence_video" | "safety_mode" | "history"
+export type EngineerSubTab = MonitorInspectorTab | AiStudioTab | AuditTab | SettingsCategory
 export type CycleFilter = "ALL" | "PASS" | "ALARM" | "VIEW_INVALID"
 export type SampleLabel = "complete" | "crossed_out" | "covered" | "absent" | "unknown_challenge"
 export type AutoCaptureLabel = "complete" | "crossed_out" | "covered" | "absent"
 export type SampleFilter = "" | SampleLabel
+
+export interface CameraStreamMode {
+  width: number
+  height: number
+  max_fps: number
+  fourcc: string
+}
+
+export interface CameraDeviceInfo {
+  dshow_index: number
+  friendly_name: string
+  device_path: string
+  vid: string
+  pid: string
+  instance_id: string
+  is_usb: boolean
+  is_virtual: boolean
+  active?: boolean
+  supported_modes: CameraStreamMode[]
+}
+
+export interface CameraActiveSummary {
+  camera_name: string
+  camera_device_id: string
+  camera_device_path: string
+  dshow_index: number
+  vid: string
+  pid: string
+  width: number
+  height: number
+  requested_width?: number
+  requested_height?: number
+  online: boolean
+  backend: string
+}
+
+export interface CameraDevicesResponse {
+  devices: CameraDeviceInfo[]
+  active: CameraActiveSummary
+}
 
 export interface AutoCaptureState {
   enabled: boolean
@@ -189,6 +238,7 @@ export const thresholdFields: [string, string, string][] = [
   ["label_min_confidence", "分类置信", "0.01"],
   ["label_min_margin", "置信差值", "0.01"],
   ["stable_state_ms", "稳定毫秒", "1"],
+  ["c_absent_duration_ms", "脱落确认(ms)", "100"],
   ["min_stable_frames", "稳定帧数", "1"],
   ["min_laplacian_variance", "清晰下限", "0.1"],
   ["min_brightness", "亮度下限", "1"],
@@ -196,11 +246,75 @@ export const thresholdFields: [string, string, string][] = [
   ["max_overexposed_fraction", "反光上限", "0.01"],
 ]
 
-export const engineerSteps: { id: EngineerStep; label: string; icon: typeof Camera }[] = [
-  { id: "monitor", label: "实时监控", icon: Camera },
+export type DenoiseMode = "off" | "balanced" | "low_light"
+
+export interface UvcPropRange {
+  supported: boolean
+  min: number
+  max: number
+  step: number
+  default: number
+  value: number
+}
+
+export interface UniversalOpticsCaps {
+  ok: boolean
+  device_path: string
+  sharpness_applied: boolean
+  powerline_applied: boolean
+  backlight_applied: boolean
+  sharpness: UvcPropRange
+  powerline: UvcPropRange
+  backlight_comp: UvcPropRange
+  gain: UvcPropRange
+}
+
+export interface InboxItem {
+  item_id: string
+  predicted_label: string
+  confidence: number
+  reason: string
+  pipe_color: string
+  box_xyxy: string
+  captured_at_utc: string
+  image_url: string
+}
+
+export interface HoldoutPrediction {
+  sample_id: string
+  true_label: string
+  pred_label: string
+  confidence: number
+  margin: number
+  is_error: boolean
+  image_url: string
+}
+
+export const engineerModules: { id: EngineerModule; label: string; title: string; icon: typeof Camera }[] = [
+  { id: "monitor", label: "监看", title: "实时监看与画质", icon: Camera },
+  { id: "ai_studio", label: "模型", title: "AI 工坊", icon: Cpu },
+  { id: "audit", label: "追溯", title: "追溯审计", icon: ClipboardList },
+  { id: "settings", label: "设置", title: "系统设置", icon: Sliders },
+]
+
+export const aiStudioTabs: { id: AiStudioTab; label: string; icon: typeof Database }[] = [
   { id: "collect", label: "采集标注", icon: Database },
+  { id: "inbox", label: "难例审核", icon: Inbox },
   { id: "train", label: "训练部署", icon: Cpu },
-  { id: "records_settings", label: "记录设置", icon: Sliders },
+]
+
+export const auditTabs: { id: AuditTab; label: string; icon: typeof ClipboardList }[] = [
+  { id: "records", label: "周期记录", icon: ClipboardList },
+  { id: "mes", label: "MES 发件箱", icon: Server },
+  { id: "storage", label: "存储管理", icon: HardDrive },
+]
+
+export const settingsCategories: { id: SettingsCategory; label: string; icon: typeof Sliders }[] = [
+  { id: "camera", label: "相机硬件", icon: Camera },
+  { id: "station_network", label: "工位网卡", icon: Globe },
+  { id: "evidence_video", label: "水印录像", icon: Video },
+  { id: "safety_mode", label: "安全与权限", icon: ShieldCheck },
+  { id: "history", label: "配置历史", icon: Clock },
 ]
 
 export const sampleClassDefs: {
@@ -222,13 +336,6 @@ export const sampleFilterOptions: { id: SampleFilter; label: string }[] = [
   { id: "covered", label: "已遮挡" },
   { id: "absent", label: "已脱落" },
   { id: "unknown_challenge", label: "挑战" },
-]
-
-export const step4SubTabs: { id: RecordsSettingsTab; label: string; icon: typeof ClipboardList }[] = [
-  { id: "records", label: "周期记录", icon: ClipboardList },
-  { id: "storage", label: "存储管理", icon: HardDrive },
-  { id: "mes", label: "MES 发件箱", icon: Server },
-  { id: "settings", label: "系统参数", icon: Sliders },
 ]
 
 export function parseAutoCapture(raw: unknown): AutoCaptureState | null {
@@ -286,13 +393,28 @@ export function isInteractiveTarget(target: EventTarget | null): boolean {
   )
 }
 
+const RANGE_COMMIT_KEYS = new Set([
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+])
+
+export function isRangeCommitKey(key: string): boolean {
+  return RANGE_COMMIT_KEYS.has(key)
+}
+
 export function readStoredThemePreference(): "light" | "dark" {
   const q = new URLSearchParams(window.location.search).get("theme")
   if (q === "dark" || q === "light") return q
   try {
-    return window.localStorage.getItem("igbt-ui-theme") === "dark" ? "dark" : "light"
+    return window.localStorage.getItem("igbt-ui-theme") === "light" ? "light" : "dark"
   } catch {
-    return "light"
+    return "dark"
   }
 }
 

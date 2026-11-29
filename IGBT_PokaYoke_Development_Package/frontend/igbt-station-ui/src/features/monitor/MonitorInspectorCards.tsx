@@ -1,9 +1,7 @@
-import { Pin, RotateCcw } from "lucide-react"
-import { CameraFrame } from "@/components/CameraFrame"
-import { CameraOpticsCard } from "@/features/optics/CameraOpticsCard"
+import NumberFlow from "@number-flow/react"
+import { RotateCcw } from "lucide-react"
 import {
   cameraText,
-  formatCTimerSeconds,
   human,
   labelText,
   pipeText,
@@ -11,131 +9,83 @@ import {
 } from "@/lib/station"
 import {
   simScenarios,
-  type EngineerStep,
-  type RecordsSettingsTab,
+  type EngineerModule,
+  type EngineerSubTab,
 } from "@/types/station"
-
-export function MonitorPinnedCrop({
-  state,
-  online,
-  valid,
-  cropSrc,
-  timer,
-  litSegments,
-  isAlarmLatched,
-  simulating,
-  onResetAlarm,
-}: {
-  state: Data
-  online: boolean
-  valid: boolean
-  cropSrc?: string
-  timer: number
-  litSegments: number
-  isAlarmLatched: boolean
-  simulating: string
-  onResetAlarm: () => void
-}) {
-  return (
-    <section className="inspector-pinned-crop" aria-label="标签特写置顶区">
-      <div className="inspector-section-head">
-        <div className="flex items-center gap-2">
-          <h3>标签特写</h3>
-          <span className="pin-badge">
-            <Pin size={14} aria-hidden="true" />
-            4× 置顶
-          </span>
-        </div>
-        <span className="mono" style={{ fontSize: 14, color: "var(--ink-2)" }}>
-          {state.label_confidence != null ? `${(Number(state.label_confidence) * 100).toFixed(1)}%` : "—"}
-        </span>
-      </div>
-      <div className="inspector-crop-frame">
-        <CameraFrame
-          fill
-          src={cropSrc}
-          alt="标签 4 倍特写"
-          focusLocked={Boolean(online && valid && cropSrc)}
-          emptyTitle={online ? "无特写流" : "等待入位"}
-          errorTitle="特写不可用"
-        />
-      </div>
-      <div className="inspector-verdict-row">
-        <div>
-          <small>标签状态</small>
-          <b style={{ color: isAlarmLatched ? "var(--bad)" : undefined }}>
-            {state.bare_hand_violation ? "裸手违规" : labelText[state.label_status] || human(state.label_status)}
-          </b>
-        </div>
-        <div style={{ textAlign: "right" }}>
-          <small>当前料管</small>
-          <b>{pipeText(state.pipe_color)}</b>
-        </div>
-      </div>
-      <div style={{ display: "grid", gap: 8 }}>
-        <div className="flex items-baseline justify-between">
-          <span style={{ fontSize: 14, color: "var(--ink-2)" }}>脱落确认</span>
-          <span className="mono" style={{ fontSize: 14, fontWeight: 600 }}>
-            {formatCTimerSeconds(timer, 2)} / 1.20s
-          </span>
-        </div>
-        <div className={`segments ${litSegments >= 12 ? "done" : ""}`}>
-          {Array.from({ length: 12 }, (_, i) => (
-            <i key={i} className={i < litSegments ? "on" : ""} />
-          ))}
-        </div>
-      </div>
-      {isAlarmLatched && (
-        <button
-          type="button"
-          className="btn btn-danger block"
-          onClick={onResetAlarm}
-          disabled={simulating !== ""}
-        >
-          <RotateCcw size={16} aria-hidden="true" />
-          报警复位
-        </button>
-      )}
-    </section>
-  )
-}
 
 export function MonitorInspectorCards({
   state,
-  config,
   valid,
   workMode,
   simulating,
-  token,
-  flash,
-  onRefresh,
+  isAlarmLatched = false,
+  totalCount = 0,
+  passCount = 0,
+  alarmCount = 0,
+  avgTaktTime = null,
+  statsScope = "recent",
   onSimulate,
   onSwitchWorkMode,
-  onGoStep,
+  onNavigate,
 }: {
   state: Data
-  config: Data
+  config?: Data
   valid: boolean
   workMode: "debug" | "strict"
   simulating: string
-  token: string
-  flash: (s: string) => void
-  onRefresh: () => Promise<void>
+  token?: string
+  flash?: (s: string) => void
+  onRefresh?: () => Promise<void>
+  isAlarmLatched?: boolean
+  totalCount?: number
+  passCount?: number
+  alarmCount?: number
+  avgTaktTime?: number | null
+  statsScope?: "all" | "recent"
   onSimulate: (scenario: string) => void
   onSwitchWorkMode: (mode: "debug" | "strict") => void
-  onGoStep: (step: EngineerStep, subTab?: RecordsSettingsTab) => void
+  onNavigate: (module: EngineerModule, subTab?: EngineerSubTab) => void
 }) {
   const steps = ["VERIFY_INITIAL", "READY", "INSPECTING", "PASS"]
   const stepNames = ["核验", "就绪", "检验", "放行"]
   const currentIdx = steps.indexOf(state.fsm_state)
   const trackedList: Data[] = Array.isArray(state.tracked_objects) ? state.tracked_objects : []
   const gripText = (v: unknown) => (v === true ? "在位" : v === false ? "未入画" : "—")
+  const yieldRate = totalCount > 0 ? `${((passCount / totalCount) * 100).toFixed(1)}%` : "—"
+  const totalLabel = statsScope === "all" ? "累计总数" : "近期总数"
 
   return (
     <>
+      <section className="inspector-section" aria-label="工位实时统计">
+        <div className="inspector-section-head">
+          <h3>工位实时统计</h3>
+          <span className="tag plain mono">
+            {avgTaktTime ? `节拍 ${avgTaktTime.toFixed(1)}s` : "待首管计拍"}
+          </span>
+        </div>
+        <div className="op-stats">
+          <div className="op-stat">
+            <b><NumberFlow className="num-flow" value={totalCount} /></b>
+            <span>{totalLabel}</span>
+          </div>
+          <div className="op-stat">
+            <b style={{ color: "var(--ok)" }}><NumberFlow className="num-flow" value={passCount} /></b>
+            <span>放行</span>
+          </div>
+          <div className="op-stat">
+            <b style={{ color: alarmCount ? "var(--bad)" : undefined }}><NumberFlow className="num-flow" value={alarmCount} /></b>
+            <span>报警</span>
+          </div>
+          <div className="op-stat">
+            <b>{yieldRate}</b>
+            <span>良率</span>
+          </div>
+        </div>
+      </section>
+
       <section className="inspector-section">
         <div className="inspector-section-head">
-          <h3>运行状态</h3>
+          <h3>运行状态与手套</h3>
           <span className={`tag ${valid ? "pass" : "warn"}`}>{human(state.fsm_state || "WAIT_PART")}</span>
         </div>
         <div className="fsm-track">
@@ -151,7 +101,7 @@ export function MonitorInspectorCards({
             <b>{cameraText[state.camera_status] || "未知"}</b>
           </div>
           <div className="inspector-mini-cell">
-            <small>手套状态</small>
+            <small>防静电手套</small>
             <b style={{ color: state.bare_hand_violation ? "var(--bad)" : undefined }}>
               {state.bare_hand_violation
                 ? "裸手违规"
@@ -159,16 +109,16 @@ export function MonitorInspectorCards({
                   ? "裸手警告"
                   : state.glove_compliant
                     ? "合规"
-                    : "待检"}
+                    : "待核验"}
             </b>
           </div>
           <div className="inspector-mini-cell">
-            <small>左手握持</small>
-            <b>{gripText(state.left_grip_active)}</b>
+            <small>左手 / 右手</small>
+            <b>{`${gripText(state.left_grip_active)} / ${gripText(state.right_grip_active)}`}</b>
           </div>
           <div className="inspector-mini-cell">
-            <small>右手握持</small>
-            <b>{gripText(state.right_grip_active)}</b>
+            <small>当前标签 / 管色</small>
+            <b>{`${labelText[state.label_status] || human(state.label_status)} · ${pipeText(state.pipe_color)}`}</b>
           </div>
         </div>
         {trackedList.length > 0 && (
@@ -188,20 +138,22 @@ export function MonitorInspectorCards({
             ))}
           </div>
         )}
+        {isAlarmLatched && (
+          <button
+            type="button"
+            className="btn btn-danger block"
+            onClick={() => onSimulate("reset")}
+            disabled={simulating !== ""}
+          >
+            <RotateCcw size={16} aria-hidden="true" />
+            报警复位
+          </button>
+        )}
       </section>
-
-      <CameraOpticsCard
-        state={state}
-        config={config}
-        valid={valid}
-        token={token}
-        flash={flash}
-        onRefresh={onRefresh}
-      />
 
       <section className="inspector-section">
         <div className="inspector-section-head">
-          <h3>工况演练</h3>
+          <h3>工况演练与快捷入口</h3>
           <span className="tag plain">{workMode === "strict" ? "车间严格" : "桌面调试"}</span>
         </div>
         <div className="grid grid-cols-2 gap-3">
@@ -237,23 +189,23 @@ export function MonitorInspectorCards({
           <button
             type="button"
             className="btn ghost sm block"
-            onClick={() => onGoStep("records_settings", "records")}
+            onClick={() => onNavigate("monitor", "optics")}
           >
-            周期记录
+            画质视野
           </button>
           <button
             type="button"
             className="btn ghost sm block"
-            onClick={() => onGoStep("records_settings", "storage")}
+            onClick={() => onNavigate("audit", "records")}
           >
-            存储管理
+            追溯记录
           </button>
           <button
             type="button"
             className="btn ghost sm block"
-            onClick={() => onGoStep("records_settings", "settings")}
+            onClick={() => onNavigate("settings", "camera")}
           >
-            系统参数
+            相机配置
           </button>
         </div>
       </section>

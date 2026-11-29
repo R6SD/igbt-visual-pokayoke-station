@@ -56,26 +56,46 @@ function pickPolicyFields(
   }
 }
 
-function estimateClipSizeMb(policy: StationEvidencePolicy): string {
+function estimateClipSizeMb(policy: StationEvidencePolicy, effectiveTargetKbps = policy.target_bitrate_kbps): string {
   const durationSec = 7
   const kbps =
     policy.rate_control_mode === "crf"
       ? Math.max(220, Math.round((38 - policy.crf) * 48 * (policy.video_fps >= 25 ? 1.4 : 1.0)))
-      : policy.target_bitrate_kbps
+      : effectiveTargetKbps
   const mb = (kbps * durationSec) / 8 / 1024
   return mb.toFixed(2)
+}
+
+function parseClampedTargetBitrate(raw: string, fallback: number): number {
+  const trimmed = raw.trim()
+  if (!trimmed) return fallback
+  const n = Number(trimmed)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(150, Math.min(12000, Math.round(n)))
+}
+
+function parseClampedMaxBitrate(raw: string, minTarget: number, fallback: number): number {
+  const trimmed = raw.trim()
+  if (!trimmed) return Math.max(200, minTarget, fallback)
+  const n = Number(trimmed)
+  if (!Number.isFinite(n)) return Math.max(200, minTarget, fallback)
+  return Math.max(200, minTarget, Math.min(20000, Math.round(n)))
 }
 
 export function EvidencePolicyCard({
   token,
   flash,
   onSaved,
+  section = "all",
 }: {
   token: string
   flash: (s: string) => void
   onSaved: () => void | Promise<void>
+  section?: "all" | "identity" | "evidence"
 }) {
   const [policy, setPolicy] = useState<StationEvidencePolicy>(defaultEvidencePolicy)
+  const [targetBitrateDraft, setTargetBitrateDraft] = useState(() => String(defaultEvidencePolicy.target_bitrate_kbps))
+  const [maxBitrateDraft, setMaxBitrateDraft] = useState(() => String(defaultEvidencePolicy.max_bitrate_kbps))
   const [network, setNetwork] = useState<NetworkIdentitySnapshot>({
     adapters: [],
     resolved_ip: "127.0.0.1",
@@ -98,7 +118,12 @@ export function EvidencePolicyCard({
 
   const applyServerSnapshot = useCallback((res: EvidencePolicyResponse) => {
     if (res.policy) {
-      setPolicy((prev) => pickPolicyFields(res.policy!, prev))
+      setPolicy((prev) => {
+        const next = pickPolicyFields(res.policy!, prev)
+        setTargetBitrateDraft(String(next.target_bitrate_kbps))
+        setMaxBitrateDraft(String(next.max_bitrate_kbps))
+        return next
+      })
     }
     if (res.network) {
       setNetwork((prev) => ({
@@ -151,12 +176,28 @@ export function EvidencePolicyCard({
     }
   }
 
+  const commitBitrateDrafts = useCallback(() => {
+    const nextTarget = parseClampedTargetBitrate(targetBitrateDraft, policy.target_bitrate_kbps)
+    const nextMax = parseClampedMaxBitrate(maxBitrateDraft, nextTarget, policy.max_bitrate_kbps)
+    setTargetBitrateDraft(String(nextTarget))
+    setMaxBitrateDraft(String(nextMax))
+    setPolicy((p) => ({
+      ...p,
+      target_bitrate_kbps: nextTarget,
+      max_bitrate_kbps: nextMax,
+    }))
+    return { nextTarget, nextMax }
+  }, [maxBitrateDraft, policy.max_bitrate_kbps, policy.target_bitrate_kbps, targetBitrateDraft])
+
   const handleSave = async () => {
     setSaving(true)
     try {
+      const { nextTarget, nextMax } = commitBitrateDrafts()
       const payload = pickPolicyFields(
         {
           ...policy,
+          target_bitrate_kbps: nextTarget,
+          max_bitrate_kbps: nextMax,
           line_name: policy.line_name.trim() || "一线",
           station_id: policy.station_id.trim() || "ST-01",
           operator_id: policy.operator_id.trim() || "OP_STATION_01",
@@ -191,30 +232,15 @@ export function EvidencePolicyCard({
     ["wm_show_reason", "触发原因"],
   ]
 
-  return (
-    <section className="inspector-section" aria-label="身份水印与视频归档策略">
-      <div className="inspector-section-head">
-        <h3>
-          <Video size={16} aria-hidden="true" style={{ display: "inline", marginRight: "6px" }} />
-          身份 · 水印 · 无声视频
-        </h3>
-        <button
-          type="button"
-          className="btn ghost sm"
-          disabled={refreshingNet}
-          onClick={() => void handleRefreshNetwork()}
-        >
-          <RefreshCw size={14} aria-hidden="true" />
-          刷新 IP
-        </button>
-      </div>
+  const saveLabel =
+    section === "identity"
+      ? "保存工位与网卡策略"
+      : section === "evidence"
+        ? "保存水印与录像策略"
+        : "保存身份与视频策略"
 
-      {loadError && (
-        <div className="evidence-hint-row" role="status">
-          <span>策略同步提示：{loadError}</span>
-        </div>
-      )}
-
+  const identityFields = (
+    <>
       <div className="field">
         <label htmlFor="policy-line-name">所属产线</label>
         <div className="evidence-chips" role="group" aria-label="预设产线选择">
@@ -259,7 +285,11 @@ export function EvidencePolicyCard({
           />
         </div>
       </div>
+    </>
+  )
 
+  const networkFields = (
+    <>
       <div className="field">
         <label htmlFor="policy-adapter-mac">本机局域网 IP 识别</label>
         <div className="evidence-hint-row">
@@ -270,7 +300,7 @@ export function EvidencePolicyCard({
               IP 漂移
             </span>
           ) : (
-            <span className="tag ok">已锁定在线</span>
+            <span className="tag pass">已锁定在线</span>
           )}
         </div>
         <select
@@ -322,7 +352,11 @@ export function EvidencePolicyCard({
           />
         </div>
       )}
+    </>
+  )
 
+  const watermarkFields = (
+    <>
       <div className="toggle-row">
         <div className="toggle-copy">
           <b>证据画面烧录防伪水印</b>
@@ -373,7 +407,11 @@ export function EvidencePolicyCard({
           <span className="studio-switch-thumb" />
         </button>
       </div>
+    </>
+  )
 
+  const videoFields = (
+    <>
       <div className="toggle-row">
         <div className="toggle-copy">
           <b>报警连拍自动合成纯视频</b>
@@ -509,18 +547,10 @@ export function EvidencePolicyCard({
                   min={150}
                   max={12000}
                   step={50}
-                  value={policy.target_bitrate_kbps}
+                  value={targetBitrateDraft}
                   className="mono"
-                  onChange={(e) =>
-                    setPolicy((p) => {
-                      const nextTarget = Math.max(150, Number(e.target.value) || 600)
-                      return {
-                        ...p,
-                        target_bitrate_kbps: nextTarget,
-                        max_bitrate_kbps: Math.max(nextTarget, p.max_bitrate_kbps),
-                      }
-                    })
-                  }
+                  onChange={(e) => setTargetBitrateDraft(e.target.value)}
+                  onBlur={() => void commitBitrateDrafts()}
                 />
               </div>
               <div className="field">
@@ -531,24 +561,131 @@ export function EvidencePolicyCard({
                   min={200}
                   max={20000}
                   step={50}
-                  value={policy.max_bitrate_kbps}
+                  value={maxBitrateDraft}
                   className="mono"
-                  onChange={(e) =>
-                    setPolicy((p) => ({
-                      ...p,
-                      max_bitrate_kbps: Math.max(200, Number(e.target.value) || 1200),
-                    }))
-                  }
+                  onChange={(e) => setMaxBitrateDraft(e.target.value)}
+                  onBlur={() => void commitBitrateDrafts()}
                 />
               </div>
             </div>
           )}
 
           <div className="evidence-hint-row">
-            <span className="mono">约 {estimateClipSizeMb(policy)} MB / 次报警（7 秒短片预估）</span>
+            <span className="mono">
+              约 {estimateClipSizeMb(policy, parseClampedTargetBitrate(targetBitrateDraft, policy.target_bitrate_kbps))} MB / 次报警（7 秒短片预估）
+            </span>
           </div>
         </>
       )}
+    </>
+  )
+
+  if (section === "identity") {
+    return (
+      <div className="settings-card-grid" aria-label="工位身份与局域网策略">
+        <section className="settings-card">
+          <div className="settings-card-head">
+            <h3>产线工位身份</h3>
+          </div>
+          {loadError && (
+            <div className="evidence-hint-row" role="status">
+              <span>策略同步提示：{loadError}</span>
+            </div>
+          )}
+          {identityFields}
+          <button
+            type="button"
+            className="btn block"
+            disabled={loading || saving}
+            onClick={() => void handleSave()}
+          >
+            {saving ? "保存中…" : saveLabel}
+          </button>
+        </section>
+
+        <section className="settings-card">
+          <div className="settings-card-head">
+            <h3>局域网网卡绑定与漂移检测</h3>
+            <button
+              type="button"
+              className="btn ghost sm"
+              disabled={refreshingNet}
+              onClick={() => void handleRefreshNetwork()}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+              刷新 IP
+            </button>
+          </div>
+          {networkFields}
+        </section>
+      </div>
+    )
+  }
+
+  if (section === "evidence") {
+    return (
+      <div className="settings-card-grid" aria-label="水印防伪与无声视频归档">
+        <section className="settings-card">
+          <div className="settings-card-head">
+            <h3>防伪水印与原图留存</h3>
+          </div>
+          {loadError && (
+            <div className="evidence-hint-row" role="status">
+              <span>策略同步提示：{loadError}</span>
+            </div>
+          )}
+          {watermarkFields}
+          <button
+            type="button"
+            className="btn block"
+            disabled={loading || saving}
+            onClick={() => void handleSave()}
+          >
+            {saving ? "保存中…" : saveLabel}
+          </button>
+        </section>
+
+        <section className="settings-card">
+          <div className="settings-card-head">
+            <h3>
+              <Video size={16} aria-hidden="true" />
+              FFmpeg 纯无声取证归档
+            </h3>
+          </div>
+          {videoFields}
+        </section>
+      </div>
+    )
+  }
+
+  return (
+    <section className="inspector-section" aria-label="身份水印与视频归档策略">
+      <div className="inspector-section-head">
+        <h3>
+          <Video size={16} aria-hidden="true" style={{ display: "inline", marginRight: "6px" }} />
+          身份 · 水印 · 无声视频
+        </h3>
+        <button
+          type="button"
+          className="btn ghost sm"
+          disabled={refreshingNet}
+          onClick={() => void handleRefreshNetwork()}
+        >
+          <RefreshCw size={14} aria-hidden="true" />
+          刷新 IP
+        </button>
+      </div>
+
+      {loadError && (
+        <div className="evidence-hint-row" role="status">
+          <span>策略同步提示：{loadError}</span>
+        </div>
+      )}
+
+      {identityFields}
+      {networkFields}
+      {watermarkFields}
+      {videoFields}
 
       <button
         type="button"
@@ -556,7 +693,7 @@ export function EvidencePolicyCard({
         disabled={loading || saving}
         onClick={() => void handleSave()}
       >
-        {saving ? "保存中…" : "保存身份与视频策略"}
+        {saving ? "保存中…" : saveLabel}
       </button>
     </section>
   )
