@@ -266,6 +266,11 @@ void LiveCameraEngine::set_auto_sample_callback(AutoSampleCallback cb) {
     auto_sample_callback_ = std::move(cb);
 }
 
+void LiveCameraEngine::set_hard_case_callback(HardCaseCallback cb) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    hard_case_callback_ = std::move(cb);
+}
+
 void LiveCameraEngine::set_evidence_root(const std::filesystem::path& root) {
     async_evidence_writer_.set_evidence_root(root);
 }

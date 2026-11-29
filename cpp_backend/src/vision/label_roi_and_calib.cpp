@@ -109,58 +109,67 @@ std::tuple<bool, bool, std::vector<std::string>> LiveCameraEngine::evaluate_live
         return {true, true, {}};
     }
 
+    const bool roi_lock_enabled = cfg.is_object() && cfg.value("roi_lock_enabled", false);
     std::vector<std::string> reasons;
-    const std::string roi_ver = cfg.is_object() ? cfg.value("roi_config_version", std::string("")) : "";
-    const json raw_rois = (cfg.is_object() && cfg.contains("rois") && cfg["rois"].is_object())
-                              ? cfg["rois"]
-                              : json::object();
-    const bool both_ends = cfg.is_object() ? cfg.value("camera_covers_both_ends", true) : true;
+    bool roi_calibrated = true;
+    bool dims_match = true;
 
-    bool has_valid_rois =
-        raw_rois.contains("tube_roi") && json_to_box(raw_rois["tube_roi"]).has_value() &&
-        raw_rois.contains("label_roi") && json_to_box(raw_rois["label_roi"]).has_value() &&
-        raw_rois.contains("label_contact_roi") && json_to_box(raw_rois["label_contact_roi"]).has_value();
-    if (both_ends && has_valid_rois) {
-        has_valid_rois =
-            raw_rois.contains("left_grip_zone") && json_to_box(raw_rois["left_grip_zone"]).has_value() &&
-            raw_rois.contains("right_grip_zone") && json_to_box(raw_rois["right_grip_zone"]).has_value();
-    }
+    if (roi_lock_enabled) {
+        const std::string roi_ver = cfg.is_object() ? cfg.value("roi_config_version", std::string("")) : "";
+        const json raw_rois = (cfg.is_object() && cfg.contains("rois") && cfg["rois"].is_object())
+                                  ? cfg["rois"]
+                                  : json::object();
+        const bool both_ends = cfg.is_object() ? cfg.value("camera_covers_both_ends", true) : true;
 
-    bool explicitly_uncalibrated = roi_ver.empty() || roi_ver == "ROI_UNCALIBRATED";
-    if (cfg.is_object() && cfg.contains("config_version") && cfg["config_version"].is_number_integer()) {
-        if (cfg["config_version"].get<int>() <= 0) explicitly_uncalibrated = true;
-    }
-    if (cfg.is_object() && cfg.contains("calibrated_at_utc")) {
-        if (cfg["calibrated_at_utc"].is_null() ||
-            (cfg["calibrated_at_utc"].is_string() && cfg["calibrated_at_utc"].get<std::string>().empty())) {
-            explicitly_uncalibrated = true;
+        bool has_valid_rois =
+            raw_rois.contains("tube_roi") && json_to_box(raw_rois["tube_roi"]).has_value() &&
+            raw_rois.contains("label_roi") && json_to_box(raw_rois["label_roi"]).has_value() &&
+            raw_rois.contains("label_contact_roi") && json_to_box(raw_rois["label_contact_roi"]).has_value();
+        if (both_ends && has_valid_rois) {
+            has_valid_rois =
+                raw_rois.contains("left_grip_zone") && json_to_box(raw_rois["left_grip_zone"]).has_value() &&
+                raw_rois.contains("right_grip_zone") && json_to_box(raw_rois["right_grip_zone"]).has_value();
         }
-    }
-    if (cfg.is_object() && cfg.contains("roi_calibrated") && cfg["roi_calibrated"].is_boolean()) {
-        if (!cfg["roi_calibrated"].get<bool>()) explicitly_uncalibrated = true;
-    }
 
-    const bool roi_calibrated = has_valid_rois && !explicitly_uncalibrated;
-    if (!roi_calibrated) {
-        reasons.push_back("ROI_UNCALIBRATED");
-    }
+        bool explicitly_uncalibrated = roi_ver.empty() || roi_ver == "ROI_UNCALIBRATED";
+        if (cfg.is_object() && cfg.contains("config_version") && cfg["config_version"].is_number_integer()) {
+            if (cfg["config_version"].get<int>() <= 0) explicitly_uncalibrated = true;
+        }
+        if (cfg.is_object() && cfg.contains("calibrated_at_utc")) {
+            if (cfg["calibrated_at_utc"].is_null() ||
+                (cfg["calibrated_at_utc"].is_string() && cfg["calibrated_at_utc"].get<std::string>().empty())) {
+                explicitly_uncalibrated = true;
+            }
+        }
+        if (cfg.is_object() && cfg.contains("roi_calibrated") && cfg["roi_calibrated"].is_boolean()) {
+            if (!cfg["roi_calibrated"].get<bool>()) explicitly_uncalibrated = true;
+        }
 
-    const int cfg_w = (cfg.is_object() && cfg.contains("camera_width") && cfg["camera_width"].is_number_integer())
-                          ? cfg["camera_width"].get<int>()
-                          : 0;
-    const int cfg_h = (cfg.is_object() && cfg.contains("camera_height") && cfg["camera_height"].is_number_integer())
-                          ? cfg["camera_height"].get<int>()
-                          : 0;
-    const bool dims_match = (cfg_w == frame_w && cfg_h == frame_h);
-    if (!dims_match) {
-        reasons.push_back("CALIBRATION_RESOLUTION_MISMATCH");
+        roi_calibrated = has_valid_rois && !explicitly_uncalibrated;
+        if (!roi_calibrated) {
+            reasons.push_back("ROI_UNCALIBRATED");
+        }
+
+        const int cfg_w = (cfg.is_object() && cfg.contains("camera_width") && cfg["camera_width"].is_number_integer())
+                              ? cfg["camera_width"].get<int>()
+                              : 0;
+        const int cfg_h = (cfg.is_object() && cfg.contains("camera_height") && cfg["camera_height"].is_number_integer())
+                              ? cfg["camera_height"].get<int>()
+                              : 0;
+        dims_match = (cfg_w == frame_w && cfg_h == frame_h);
+        if (!dims_match) {
+            reasons.push_back("CALIBRATION_RESOLUTION_MISMATCH");
+        }
     }
 
     bool cam_match = true;
     if (cfg.is_object() && cfg.contains("camera_device_id") && cfg["camera_device_id"].is_string()) {
         const std::string cfg_cam = cfg["camera_device_id"].get<std::string>();
         std::lock_guard<std::mutex> lk(mutex_);
-        if (!cfg_cam.empty() && cfg_cam != camera_device_id_ && cfg_cam != "CAM_STATION_01") {
+        const bool is_legacy_placeholder =
+            (cfg_cam == "CAM_STATION_01" || cfg_cam == "CAM_0" || cfg_cam == "CAM_DEFAULT");
+        if (!cfg_cam.empty() && !is_legacy_placeholder &&
+            cfg_cam != camera_device_id_ && cfg_cam != camera_device_path_) {
             cam_match = false;
         }
     }
@@ -176,7 +185,9 @@ LiveCameraEngine::ClassificationResult LiveCameraEngine::classify_live_label_roi
     const cv::Mat& crop,
     bool target_locked,
     bool contact_seen,
-    bool label_occluded
+    bool label_occluded,
+    double label_min_conf,
+    double label_min_margin
 ) {
     const double t0 = monotonic_seconds();
     ClassificationResult out{};
@@ -206,6 +217,7 @@ LiveCameraEngine::ClassificationResult LiveCameraEngine::classify_live_label_roi
 
     std::optional<std::string> nn_pred;
     double nn_conf = 0.0;
+    double nn_margin = 1.0;
     std::string nn_version;
     std::string nn_backend;
 
@@ -229,6 +241,17 @@ LiveCameraEngine::ClassificationResult LiveCameraEngine::classify_live_label_roi
     if (eval.valid) {
         nn_pred = eval.raw_predicted_class;
         nn_conf = eval.max_prob;
+        double top1 = 0.0;
+        double top2 = 0.0;
+        for (double p : eval.calibrated_probs) {
+            if (p >= top1) {
+                top2 = top1;
+                top1 = p;
+            } else if (p > top2) {
+                top2 = p;
+            }
+        }
+        nn_margin = std::max(0.0, top1 - top2);
         nn_version = eval.model_version;
         const std::string kind_prefix =
             (label_classifier_.model_kind() == vision::LabelOodClassifier::ModelKind::ONNX_DNN)
@@ -271,7 +294,9 @@ LiveCameraEngine::ClassificationResult LiveCameraEngine::classify_live_label_roi
     out.infer_ms = round_to((monotonic_seconds() - t0) * 1000.0, 2);
 
     // Neural model class-specific optical corroboration gate
-    if (nn_pred.has_value() && nn_conf >= 0.80) {
+    const double eff_min_conf = std::isfinite(label_min_conf) ? std::clamp(label_min_conf, 0.0, 1.0) : 0.80;
+    const double eff_min_margin = std::isfinite(label_min_margin) ? std::clamp(label_min_margin, 0.0, 1.0) : 0.0;
+    if (nn_pred.has_value() && nn_conf >= eff_min_conf && nn_margin >= eff_min_margin) {
         const std::string& pred = *nn_pred;
         if (pred == "covered") {
             out.label_status = "covered";

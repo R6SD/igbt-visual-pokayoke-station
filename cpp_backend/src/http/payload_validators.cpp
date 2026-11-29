@@ -264,7 +264,7 @@ json validate_runtime_snapshot_payload(const json& payload) {
     }
 
     int c_timer_ms = payload.value("c_timer_ms", 0);
-    if (c_timer_ms < 0 || c_timer_ms > 1200) {
+    if (c_timer_ms < 0 || c_timer_ms > 5000) {
         throw DatabaseHttpError(422, "INVALID_C_TIMER_MS");
     }
 

@@ -185,7 +185,7 @@ SimulationRunResult run_simulation_scenario(
     fsm_cfg.initial_complete_ms = 400;
     fsm_cfg.stable_state_ms = 400;
     fsm_cfg.min_stable_frames = 5;
-    fsm_cfg.c_absent_duration_ms = 1200;
+    fsm_cfg.c_absent_duration_ms = 400;
     fsm_cfg.max_frame_gap_ms = 200;
     fsm_cfg.hand_leave_stable_ms = 200;
 
@@ -304,6 +304,7 @@ SimulationRunResult run_simulation_scenario(
             {"operator_message", zh.operator_message},
             {"engineer_message", zh.engineer_message},
             {"c_timer_ms", fsm.c_timer_ms()},
+            {"c_absent_duration_ms", fsm.config().c_absent_duration_ms},
             {"cycle_id", fsm.cycle_id().has_value() ? json(*fsm.cycle_id()) : json(nullptr)},
             {"pipe_color", pipe_color},
             {"operator_anon_id", "OP_STATION_01"},

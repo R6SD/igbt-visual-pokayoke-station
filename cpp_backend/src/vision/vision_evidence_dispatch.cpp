@@ -1,5 +1,7 @@
 #include <igbt/vision_engine.hpp>
 
+#include <opencv2/imgproc.hpp>
+
 #include <algorithm>
 #include <iostream>
 #include <utility>
@@ -42,6 +44,25 @@ LiveCameraEngine::AutoCaptureDispatch LiveCameraEngine::evaluate_auto_capture_lo
     const int stride = std::max(1, auto_capture_.every_n_frames);
     if ((current_frame_id % stride) != 0) {
         return dispatch;
+    }
+
+    // Blur quality gate: skip motion-blurred crops before dedup/saving
+    if (!raw_label_crop.empty() && auto_capture_.label != "unknown_challenge") {
+        cv::Mat blur_gray;
+        if (raw_label_crop.channels() == 3) {
+            cv::cvtColor(raw_label_crop, blur_gray, cv::COLOR_BGR2GRAY);
+        } else {
+            blur_gray = raw_label_crop;
+        }
+        cv::Mat lap;
+        cv::Laplacian(blur_gray, lap, CV_64F);
+        cv::Scalar lap_mean;
+        cv::Scalar lap_stddev;
+        cv::meanStdDev(lap, lap_mean, lap_stddev);
+        const double lap_var = lap_stddev[0] * lap_stddev[0];
+        if (lap_var < 18.0) {
+            return dispatch;
+        }
     }
 
     bool should_fire = true;

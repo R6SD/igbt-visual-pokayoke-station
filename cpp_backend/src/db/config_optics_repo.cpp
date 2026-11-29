@@ -21,6 +21,8 @@ json StationDatabase::default_config() {
     return json{
         {"config_version", 0},
         {"roi_config_version", "ROI_UNCALIBRATED"},
+        {"roi_lock_enabled", false},
+        {"workzone_roi", json::array({0.04, 0.04, 0.96, 0.96})},
         {"camera_device_id", "CAM_STATION_01"},
         {"camera_width", kDefaultCameraWidth},
         {"camera_height", kDefaultCameraHeight},
@@ -32,6 +34,7 @@ json StationDatabase::default_config() {
             {"label_min_confidence", 0.85},
             {"label_min_margin", 0.15},
             {"stable_state_ms", 500},
+            {"c_absent_duration_ms", 400},
             {"min_stable_frames", 5},
             {"min_laplacian_variance", 120.0},
             {"min_brightness", 55.0},
@@ -101,7 +104,7 @@ json StationDatabase::validate_config_update(const json& payload) {
     }
     static const std::set<std::string> kAllowedKeys = {
         "camera_device_id", "camera_width", "camera_height",
-        "camera_covers_both_ends", "rois", "thresholds"
+        "camera_covers_both_ends", "roi_lock_enabled", "workzone_roi", "rois", "thresholds"
     };
     for (auto it = payload.begin(); it != payload.end(); ++it) {
         if (kAllowedKeys.find(it.key()) == kAllowedKeys.end()) {
@@ -113,7 +116,7 @@ json StationDatabase::validate_config_update(const json& payload) {
         throw DatabaseHttpError(422, "INVALID_CAMERA_DEVICE_ID");
     }
     const std::string cam_id = payload["camera_device_id"].get<std::string>();
-    if (cam_id.empty() || cam_id.size() > 256) {
+    if (cam_id.empty() || cam_id.size() > 512) {
         throw DatabaseHttpError(422, "INVALID_CAMERA_DEVICE_ID");
     }
 
@@ -137,7 +140,45 @@ json StationDatabase::validate_config_update(const json& payload) {
         covers_both = payload["camera_covers_both_ends"].get<bool>();
     }
 
-    if (!payload.contains("rois") || !payload["rois"].is_object()) {
+    bool roi_lock_enabled = false;
+    if (payload.contains("roi_lock_enabled")) {
+        if (!payload["roi_lock_enabled"].is_boolean()) {
+            throw DatabaseHttpError(422, "INVALID_ROI_LOCK_ENABLED");
+        }
+        roi_lock_enabled = payload["roi_lock_enabled"].get<bool>();
+    }
+
+    json clean_workzone = json::array({0.04, 0.04, 0.96, 0.96});
+    if (payload.contains("workzone_roi")) {
+        const json& wz = payload["workzone_roi"];
+        if (!wz.is_array() || wz.size() != 4) {
+            throw DatabaseHttpError(422, "INVALID_WORKZONE_ROI");
+        }
+        std::array<double, 4> wcoords{};
+        for (std::size_t i = 0; i < 4; ++i) {
+            if (!wz[i].is_number() || wz[i].is_boolean()) {
+                throw DatabaseHttpError(422, "INVALID_WORKZONE_ROI");
+            }
+            wcoords[i] = wz[i].get<double>();
+            if (!std::isfinite(wcoords[i])) {
+                throw DatabaseHttpError(422, "INVALID_WORKZONE_ROI");
+            }
+        }
+        if (!(0.0 <= wcoords[0] && wcoords[0] < wcoords[2] && wcoords[2] <= 1.0 &&
+              0.0 <= wcoords[1] && wcoords[1] < wcoords[3] && wcoords[3] <= 1.0 &&
+              (wcoords[2] - wcoords[0]) >= 0.10 && (wcoords[3] - wcoords[1]) >= 0.10)) {
+            throw DatabaseHttpError(422, "WORKZONE_ROI_OUT_OF_BOUNDS");
+        }
+        clean_workzone = json::array({wcoords[0], wcoords[1], wcoords[2], wcoords[3]});
+    }
+
+    const json rois = (payload.contains("rois") && payload["rois"].is_object())
+                          ? payload["rois"]
+                          : json::object();
+    if (payload.contains("rois") && !payload["rois"].is_object()) {
+        throw DatabaseHttpError(422, "INVALID_ROIS");
+    }
+    if (roi_lock_enabled && !payload.contains("rois")) {
         throw DatabaseHttpError(422, "INVALID_ROIS");
     }
     if (!payload.contains("thresholds") || !payload["thresholds"].is_object()) {
@@ -152,52 +193,53 @@ json StationDatabase::validate_config_update(const json& payload) {
     std::set<std::string> allowed_rois = required_rois;
     allowed_rois.insert("quality_roi");
 
-    const json& rois = payload["rois"];
-    std::vector<std::string> missing;
-    for (const auto& req_name : required_rois) {
-        if (!rois.contains(req_name)) missing.push_back(req_name);
-    }
-    if (!missing.empty()) {
-        throw DatabaseHttpError(422, json{{"missing_rois", missing}}, "MISSING_ROIS");
-    }
-
     json clean_rois = json::object();
-    for (auto it = rois.begin(); it != rois.end(); ++it) {
-        const std::string& name = it.key();
-        const json& box = it.value();
-        if (allowed_rois.find(name) == allowed_rois.end() || !box.is_array() || box.size() != 4) {
-            throw DatabaseHttpError(422, "INVALID_ROI:" + name);
+    if (roi_lock_enabled || !rois.empty()) {
+        std::vector<std::string> missing;
+        for (const auto& req_name : required_rois) {
+            if (!rois.contains(req_name)) missing.push_back(req_name);
         }
-        std::array<double, 4> coords{};
-        for (std::size_t i = 0; i < 4; ++i) {
-            if (!box[i].is_number() || box[i].is_boolean()) {
-                throw DatabaseHttpError(422, "INVALID_ROI:" + name);
-            }
-            coords[i] = box[i].get<double>();
-            if (!std::isfinite(coords[i])) {
-                throw DatabaseHttpError(422, "INVALID_ROI:" + name);
-            }
+        if (!missing.empty()) {
+            throw DatabaseHttpError(422, json{{"missing_rois", missing}}, "MISSING_ROIS");
         }
-        if (!(0.0 <= coords[0] && coords[0] < coords[2] && coords[2] <= 1.0 &&
-              0.0 <= coords[1] && coords[1] < coords[3] && coords[3] <= 1.0)) {
-            throw DatabaseHttpError(422, "ROI_OUT_OF_NORMALIZED_BOUNDS:" + name);
-        }
-        clean_rois[name] = json::array({coords[0], coords[1], coords[2], coords[3]});
-    }
 
-    if (covers_both) {
-        const auto c = clean_rois["label_contact_roi"];
-        const double cx1 = c[0].get<double>(), cy1 = c[1].get<double>();
-        const double cx2 = c[2].get<double>(), cy2 = c[3].get<double>();
-        const double area = (cx2 - cx1) * (cy2 - cy1);
-        for (const char* gname : {"left_grip_zone", "right_grip_zone"}) {
-            const auto g = clean_rois[gname];
-            const double gx1 = g[0].get<double>(), gy1 = g[1].get<double>();
-            const double gx2 = g[2].get<double>(), gy2 = g[3].get<double>();
-            const double iw = std::max(0.0, std::min(cx2, gx2) - std::max(cx1, gx1));
-            const double ih = std::max(0.0, std::min(cy2, gy2) - std::max(cy1, gy1));
-            if (area > 0.0 && (iw * ih) / area > 0.01) {
-                throw DatabaseHttpError(422, "CONTACT_ROI_OVERLAPS_GRIP_ZONE");
+        for (auto it = rois.begin(); it != rois.end(); ++it) {
+            const std::string& name = it.key();
+            const json& box = it.value();
+            if (allowed_rois.find(name) == allowed_rois.end() || !box.is_array() || box.size() != 4) {
+                throw DatabaseHttpError(422, "INVALID_ROI:" + name);
+            }
+            std::array<double, 4> coords{};
+            for (std::size_t i = 0; i < 4; ++i) {
+                if (!box[i].is_number() || box[i].is_boolean()) {
+                    throw DatabaseHttpError(422, "INVALID_ROI:" + name);
+                }
+                coords[i] = box[i].get<double>();
+                if (!std::isfinite(coords[i])) {
+                    throw DatabaseHttpError(422, "INVALID_ROI:" + name);
+                }
+            }
+            if (!(0.0 <= coords[0] && coords[0] < coords[2] && coords[2] <= 1.0 &&
+                  0.0 <= coords[1] && coords[1] < coords[3] && coords[3] <= 1.0)) {
+                throw DatabaseHttpError(422, "ROI_OUT_OF_NORMALIZED_BOUNDS:" + name);
+            }
+            clean_rois[name] = json::array({coords[0], coords[1], coords[2], coords[3]});
+        }
+
+        if (covers_both) {
+            const auto c = clean_rois["label_contact_roi"];
+            const double cx1 = c[0].get<double>(), cy1 = c[1].get<double>();
+            const double cx2 = c[2].get<double>(), cy2 = c[3].get<double>();
+            const double area = (cx2 - cx1) * (cy2 - cy1);
+            for (const char* gname : {"left_grip_zone", "right_grip_zone"}) {
+                const auto g = clean_rois[gname];
+                const double gx1 = g[0].get<double>(), gy1 = g[1].get<double>();
+                const double gx2 = g[2].get<double>(), gy2 = g[3].get<double>();
+                const double iw = std::max(0.0, std::min(cx2, gx2) - std::max(cx1, gx1));
+                const double ih = std::max(0.0, std::min(cy2, gy2) - std::max(cy1, gy1));
+                if (area > 0.0 && (iw * ih) / area > 0.01) {
+                    throw DatabaseHttpError(422, "CONTACT_ROI_OVERLAPS_GRIP_ZONE");
+                }
             }
         }
     }
@@ -227,11 +269,14 @@ json StationDatabase::validate_config_update(const json& payload) {
             throw DatabaseHttpError(422, std::string("THRESHOLD_OUT_OF_RANGE:") + key);
         }
     }
-    for (const char* key : {"stable_state_ms", "min_stable_frames", "min_laplacian_variance",
+    for (const char* key : {"stable_state_ms", "c_absent_duration_ms", "min_stable_frames", "min_laplacian_variance",
                             "min_brightness", "max_brightness", "max_overexposed_fraction"}) {
         if (auto v = get_thr(key); v.has_value() && *v < 0.0) {
             throw DatabaseHttpError(422, std::string("THRESHOLD_MUST_BE_NONNEGATIVE:") + key);
         }
+    }
+    if (auto v = get_thr("c_absent_duration_ms"); v.has_value() && *v > 5000.0) {
+        throw DatabaseHttpError(422, "THRESHOLD_OUT_OF_RANGE:c_absent_duration_ms");
     }
     for (const char* key : {"min_brightness", "max_brightness"}) {
         if (auto v = get_thr(key); v.has_value() && *v > 255.0) {
@@ -252,6 +297,8 @@ json StationDatabase::validate_config_update(const json& payload) {
         {"camera_width", cam_w},
         {"camera_height", cam_h},
         {"camera_covers_both_ends", covers_both},
+        {"roi_lock_enabled", roi_lock_enabled},
+        {"workzone_roi", clean_workzone},
         {"rois", clean_rois},
         {"thresholds", clean_thresholds},
         {"mode", "shadow"},
@@ -325,6 +372,83 @@ json StationDatabase::update_config(const json& payload, const std::string& acto
     return config;
 }
 
+json StationDatabase::update_camera_binding(
+    const std::string& device_id,
+    int width,
+    int height,
+    const std::string& actor
+) {
+    if (device_id.empty() || device_id.size() > 512) {
+        throw DatabaseHttpError(422, "INVALID_CAMERA_DEVICE_PATH");
+    }
+    if (width < 320 || width > 3840 || height < 240 || height > 2160) {
+        throw DatabaseHttpError(422, "CAMERA_DIMENSIONS_OUT_OF_RANGE");
+    }
+    const std::string now = utc_now_iso();
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    TransactionGuard tx(db_);
+    json config = latest_config_unlocked();
+    if (!config.is_object()) {
+        config = default_config();
+    }
+    config["camera_device_id"] = device_id;
+    config["camera_width"] = width;
+    config["camera_height"] = height;
+
+    const int cur_ver = config.value("config_version", 0);
+    const std::string cur_roi_ver = config.value("roi_config_version", std::string("ROI_UNCALIBRATED"));
+    const bool already_calibrated = (cur_ver > 0 && cur_roi_ver != "ROI_UNCALIBRATED");
+
+    if (already_calibrated) {
+        const int next_version = cur_ver + 1;
+        std::ostringstream ver_oss;
+        ver_oss << "ROI_V" << std::setw(3) << std::setfill('0') << next_version;
+        const std::string roi_ver = ver_oss.str();
+        config["config_version"] = next_version;
+        config["roi_config_version"] = roi_ver;
+        config["calibrated_at_utc"] = now;
+        const std::string dumped = config.dump();
+
+        StmtGuard ins_hist(db_, "INSERT INTO configuration_history VALUES(?,?,?,?,?);");
+        sqlite3_bind_int(ins_hist.get(), 1, next_version);
+        bind_text(ins_hist.get(), 2, roi_ver);
+        bind_text(ins_hist.get(), 3, now);
+        bind_text(ins_hist.get(), 4, actor);
+        bind_text(ins_hist.get(), 5, dumped);
+        if (sqlite3_step(ins_hist.get()) != SQLITE_DONE) {
+            throw std::runtime_error(std::string("Failed to insert configuration_history: ") + sqlite3_errmsg(db_));
+        }
+
+        StmtGuard upd_cur(db_, "INSERT OR REPLACE INTO config_current VALUES(1,?,?,?,?,?);");
+        sqlite3_bind_int(upd_cur.get(), 1, next_version);
+        bind_text(upd_cur.get(), 2, roi_ver);
+        bind_text(upd_cur.get(), 3, now);
+        bind_text(upd_cur.get(), 4, actor);
+        bind_text(upd_cur.get(), 5, dumped);
+        if (sqlite3_step(upd_cur.get()) != SQLITE_DONE) {
+            throw std::runtime_error(std::string("Failed to update config_current: ") + sqlite3_errmsg(db_));
+        }
+    } else {
+        config["config_version"] = 0;
+        config["roi_config_version"] = "ROI_UNCALIBRATED";
+        const std::string dumped = config.dump();
+
+        StmtGuard upd_cur(db_, "INSERT OR REPLACE INTO config_current VALUES(1,?,?,?,?,?);");
+        sqlite3_bind_int(upd_cur.get(), 1, 0);
+        bind_text(upd_cur.get(), 2, "ROI_UNCALIBRATED");
+        bind_text(upd_cur.get(), 3, now);
+        bind_text(upd_cur.get(), 4, actor);
+        bind_text(upd_cur.get(), 5, dumped);
+        if (sqlite3_step(upd_cur.get()) != SQLITE_DONE) {
+            throw std::runtime_error(std::string("Failed to update config_current: ") + sqlite3_errmsg(db_));
+        }
+    }
+
+    tx.commit();
+    return config;
+}
+
 json StationDatabase::list_config_history(int limit) const {
     const int clamped = std::clamp(limit, 1, 200);
     std::lock_guard<std::mutex> lock(mutex_);
@@ -378,7 +502,8 @@ json StationDatabase::save_camera_optics(const json& payload, const std::string&
         throw DatabaseHttpError(422, "INVALID_CAMERA_OPTICS_PAYLOAD");
     }
     static const std::set<std::string> kAllowed = {
-        "lock_3a", "exposure", "gain", "focus", "wb_temperature", "backlight_comp", "calibrated"
+        "lock_3a", "exposure", "gain", "focus", "wb_temperature", "backlight_comp",
+        "sharpness_pct", "powerline_hz", "denoise_mode", "calibrated"
     };
     for (auto it = payload.begin(); it != payload.end(); ++it) {
         if (kAllowed.find(it.key()) == kAllowed.end()) {
@@ -388,6 +513,12 @@ json StationDatabase::save_camera_optics(const json& payload, const std::string&
         const json& v = it.value();
         if (k == "lock_3a" || k == "calibrated") {
             if (!v.is_boolean()) throw DatabaseHttpError(422, "INVALID_OPTICS_FIELD:" + k);
+        } else if (k == "denoise_mode") {
+            if (!v.is_string()) throw DatabaseHttpError(422, "INVALID_OPTICS_FIELD:" + k);
+            const std::string mode_s = v.get<std::string>();
+            if (mode_s != "off" && mode_s != "balanced" && mode_s != "low_light") {
+                throw DatabaseHttpError(422, "INVALID_DENOISE_MODE:" + mode_s);
+            }
         } else if (k == "backlight_comp") {
             if (!(v.is_boolean() || (v.is_number() && !v.is_boolean() && std::isfinite(v.get<double>())))) {
                 throw DatabaseHttpError(422, "INVALID_OPTICS_FIELD:" + k);
@@ -415,7 +546,24 @@ json StationDatabase::save_camera_optics(const json& payload, const std::string&
     }
     CameraOpticsConfig merged = camera_optics_from_json(payload, current);
     if (!payload.contains("calibrated")) {
-        merged.calibrated = true;
+        const bool has_3a_keys =
+            payload.contains("exposure") ||
+            payload.contains("gain") ||
+            payload.contains("focus") ||
+            payload.contains("wb_temperature");
+        const bool changed_3a_values =
+            (payload.contains("exposure") && std::abs(merged.exposure - current.exposure) > 1e-6) ||
+            (payload.contains("gain") && std::abs(merged.gain - current.gain) > 1e-6) ||
+            (payload.contains("focus") && merged.focus != current.focus) ||
+            (payload.contains("wb_temperature") && merged.wb_temperature != current.wb_temperature);
+        const bool has_non_3a_toggle =
+            payload.contains("denoise_mode") ||
+            payload.contains("sharpness_pct") ||
+            payload.contains("powerline_hz") ||
+            payload.contains("backlight_comp");
+        if (merged.lock_3a && (changed_3a_values || (has_3a_keys && !has_non_3a_toggle))) {
+            merged.calibrated = true;
+        }
     }
 
     const json clean_json = camera_optics_to_json(merged);

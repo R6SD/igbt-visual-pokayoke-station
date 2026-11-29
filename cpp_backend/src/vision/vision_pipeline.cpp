@@ -13,7 +13,6 @@ namespace igbt {
 namespace {
 
 using vision_internal::box_to_json;
-using vision_internal::live_fsm_config;
 using vision_internal::round_to;
 
 double threshold_double(const json& thresholds, const char* key, double fallback) {
@@ -40,6 +39,10 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
     uint64_t frame_cycle_gen = 0;
     bool show_aux_now = false;
     bool need_tracker_reset = false;
+    std::string denoise_mode_str = "balanced";
+    double cached_label_min_conf = 0.80;
+    double cached_label_min_margin = 0.0;
+    Box cached_workzone_roi{0.04, 0.04, 0.96, 0.96};
 
     {
         std::lock_guard<std::mutex> lk(mutex_);
@@ -49,6 +52,10 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
         work_mode_gen = work_mode_generation_;
         frame_cycle_gen = cycle_generation_;
         show_aux_now = show_auxiliary_rois_;
+        denoise_mode_str = optics_config_.denoise_mode;
+        cached_label_min_conf = configured_label_min_conf_;
+        cached_label_min_margin = configured_label_min_margin_;
+        cached_workzone_roi = configured_workzone_roi_;
         const bool mirror_changed =
             (mirror_now != applied_mirror_horizontal_) || (mirror_gen != applied_mirror_generation_);
         need_tracker_reset = pending_tracker_reset_ || mirror_changed;
@@ -61,6 +68,7 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
 
     if (need_tracker_reset) {
         reset_tracking_state();
+        frame_denoiser_.reset();
         applied_mirror_horizontal_ = mirror_now;
         applied_mirror_generation_ = mirror_gen;
     }
@@ -71,6 +79,9 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
     } else {
         frame = input_bgr.clone();
     }
+
+    const vision::DenoiseMode denoise_enum = vision::parse_denoise_mode(denoise_mode_str);
+    const double denoise_elapsed_ms = frame_denoiser_.process_in_place(frame, denoise_enum);
 
     int64_t current_frame_id = 0;
     double measured_fps = kDefaultTargetFps;
@@ -109,7 +120,29 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
         }
     }
 
-    const TrackResult tr = track_dynamic_targets(frame, work_mode_now, expected_tube_width_norm);
+    Box active_workzone_roi = cached_workzone_roi;
+    if (cfg.is_object() && cfg.contains("workzone_roi") &&
+        cfg["workzone_roi"].is_array() && cfg["workzone_roi"].size() == 4) {
+        const auto& wz_arr = cfg["workzone_roi"];
+        if (wz_arr[0].is_number() && !wz_arr[0].is_boolean() &&
+            wz_arr[1].is_number() && !wz_arr[1].is_boolean() &&
+            wz_arr[2].is_number() && !wz_arr[2].is_boolean() &&
+            wz_arr[3].is_number() && !wz_arr[3].is_boolean()) {
+            const Box parsed_wz{
+                wz_arr[0].get<double>(),
+                wz_arr[1].get<double>(),
+                wz_arr[2].get<double>(),
+                wz_arr[3].get<double>()
+            };
+            if (valid_box(parsed_wz)) {
+                active_workzone_roi = parsed_wz;
+            }
+        }
+    }
+
+    const TrackResult tr = track_dynamic_targets(
+        frame, work_mode_now, expected_tube_width_norm, active_workzone_roi
+    );
     const Box eval_box = (tr.target_locked && tr.label_box.has_value()) ? *tr.label_box : rois.label_roi;
     const auto quality = measure_label_quality(frame, eval_box);
 
@@ -164,8 +197,14 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
         if (qm.underexposed_fraction > max_underexp) reasons.push_back("UNDEREXPOSED");
     }
 
+    const bool roi_lock_enabled = cfg.is_object() && cfg.value("roi_lock_enabled", false);
+    const json workzone_roi_json =
+        (cfg.is_object() && cfg.contains("workzone_roi") && cfg["workzone_roi"].is_array() && cfg["workzone_roi"].size() == 4)
+            ? cfg["workzone_roi"]
+            : json::array({0.04, 0.04, 0.96, 0.96});
+
     bool label_roi_drift_exceeded = false;
-    if (strict_mode && config_match && tr.target_locked && tr.label_box.has_value()) {
+    if (strict_mode && roi_lock_enabled && config_match && tr.target_locked && tr.label_box.has_value()) {
         const Box lb = *tr.label_box;
         const double cal_cx = (rois.label_roi[0] + rois.label_roi[2]) * 0.5;
         const double cal_cy = (rois.label_roi[1] + rois.label_roi[3]) * 0.5;
@@ -223,13 +262,26 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
         !tr.tube_align.rectified_label_bgr.empty()
             ? tr.tube_align.rectified_label_bgr
             : raw_label_crop;
+    const double label_min_conf = std::clamp(
+        threshold_double(thresholds, "label_min_confidence", cached_label_min_conf),
+        0.0,
+        1.0
+    );
+    const double label_min_margin = std::clamp(
+        threshold_double(thresholds, "label_min_margin", cached_label_min_margin),
+        0.0,
+        1.0
+    );
+
     ClassificationResult cls{};
     if (allow_rectified_cls) {
         cls = classify_live_label_roi(
             label_crop_for_cls,
             tr.target_locked,
             contact_seen_now,
-            tracked.hand_contact_candidate
+            tracked.hand_contact_candidate,
+            label_min_conf,
+            label_min_margin
         );
     }
 
@@ -255,6 +307,13 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
     bool hud_bare_violation = false;
     bool hud_alarm_latched = false;
     AutoCaptureDispatch auto_dispatch{};
+    HardCaseCallback hc_callback;
+    cv::Mat hc_crop;
+    std::string hc_label;
+    double hc_conf = 0.0;
+    std::string hc_reason;
+    std::string hc_color = "yellow";
+    std::optional<Box> hc_box;
     std::vector<BurstDispatchItem> bursts_to_enqueue;
     bool active_burst_just_started = false;
 
@@ -277,8 +336,24 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
         height_ = h;
         fps_ = round_to(measured_fps, 1);
         inference_ms_ = cls.infer_ms;
+        denoise_ms_ = round_to(denoise_elapsed_ms, 2);
 
         auto_dispatch = evaluate_auto_capture_locked(current_frame_id, raw_label_crop);
+
+        const bool is_gray_zone = cls.confidence.has_value() && *cls.confidence >= 0.35 && *cls.confidence <= 0.72;
+        if (hard_case_callback_ && tr.target_locked && !raw_label_crop.empty() && quality_ok &&
+            (cls.ood_rejected || is_gray_zone) && (capture_ts - last_hardcase_enqueue_mono_) >= 5.0) {
+            last_hardcase_enqueue_mono_ = capture_ts;
+            hc_callback = hard_case_callback_;
+            hc_crop = raw_label_crop.clone();
+            hc_label = cls.label_status;
+            hc_conf = cls.confidence.value_or(0.0);
+            hc_reason = cls.ood_rejected
+                            ? (cls.ood_reason.empty() ? std::string("OOD_REJECTED") : cls.ood_reason)
+                            : std::string("LOW_CONFIDENCE_GRAY_ZONE");
+            hc_color = cls.pipe_color.empty() ? std::string("yellow") : cls.pipe_color;
+            hc_box = tr.label_box;
+        }
 
         json optics_snap = camera_optics_to_json(optics_config_);
         optics_snap["auto_calibrating"] = auto_calibrating_;
@@ -290,6 +365,9 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
             {"camera_online", true},
             {"camera_name", camera_name_},
             {"camera_device_id", camera_device_id_},
+            {"camera_device_path", camera_device_path_},
+            {"camera_vid", camera_vid_},
+            {"camera_pid", camera_pid_},
             {"backend", backend_},
             {"camera_width", w},
             {"camera_height", h},
@@ -322,6 +400,8 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
             {"model_version", cls.model_version},
             {"inference_backend", cls.backend_label},
             {"inference_ms", cls.infer_ms},
+            {"denoise_ms", denoise_ms_},
+            {"denoise_mode", vision::denoise_mode_to_string(denoise_enum)},
             {"show_auxiliary_rois", show_aux_now},
             {"mirror_horizontal", mirror_now},
             {"work_mode", work_mode_now},
@@ -330,6 +410,8 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
             {"tracked_objects", tr.tracked_objects},
             {"tracked_label_box", (tr.target_locked && tr.label_box.has_value()) ? box_to_json(tr.label_box) : json(nullptr)},
             {"config_version", roi_ver},
+            {"roi_lock_enabled", roi_lock_enabled},
+            {"workzone_roi", workzone_roi_json},
             {"auto_capture", auto_capture_.to_json()},
             {"live_stream_url", "/api/camera/stream"},
             {"live_crop_url", "/api/camera/stream_crop"},
@@ -373,7 +455,7 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
                         if (!pass_target_lost_since_.has_value()) {
                             pass_target_lost_since_ = fsm_now;
                         } else if ((fsm_now - *pass_target_lost_since_) >= 0.5) {
-                            fsm_ = InspectionFSM(live_fsm_config(label_classifier_.gate_config().alarm_streak_threshold));
+                            fsm_ = InspectionFSM(current_live_fsm_config());
                             ++cycle_generation_;
                             pass_target_lost_since_.reset();
                             active_cycle_tube_center_.reset();
@@ -389,7 +471,7 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
                             latched_cycle_id_ = fsm_.cycle_id();
                             changed = true;
                         } else {
-                            fsm_ = InspectionFSM(live_fsm_config(label_classifier_.gate_config().alarm_streak_threshold));
+                            fsm_ = InspectionFSM(current_live_fsm_config());
                             active_cycle_tube_center_.reset();
                             active_cycle_pipe_color_.clear();
                             active_cycle_end_asymmetry_.reset();
@@ -397,7 +479,7 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
                             changed = true;
                         }
                     } else if (fsm_.state() != FSMState::WAIT_PART) {
-                        fsm_ = InspectionFSM(live_fsm_config(label_classifier_.gate_config().alarm_streak_threshold));
+                        fsm_ = InspectionFSM(current_live_fsm_config());
                         active_cycle_tube_center_.reset();
                         active_cycle_pipe_color_.clear();
                         active_cycle_end_asymmetry_.reset();
@@ -591,6 +673,7 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
             state_["operator_message"] = zh.operator_message;
             state_["engineer_message"] = zh.engineer_message;
             state_["c_timer_ms"] = fsm_.c_timer_ms();
+            state_["c_absent_duration_ms"] = fsm_.config().c_absent_duration_ms;
             state_["cycle_id"] = active_cycle_id.has_value() ? json(*active_cycle_id) : json(nullptr);
             raw_frame_state_ = state_;
 
@@ -648,6 +731,9 @@ bool LiveCameraEngine::process_frame_internal(const cv::Mat& input_bgr, double c
         bursts_to_enqueue,
         auto_dispatch
     );
+    if (hc_callback && !hc_crop.empty()) {
+        hc_callback(hc_crop, hc_label, hc_conf, hc_reason, hc_color, hc_box);
+    }
     return true;
 }
 

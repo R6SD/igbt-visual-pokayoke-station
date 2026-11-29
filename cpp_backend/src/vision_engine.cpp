@@ -34,15 +34,27 @@ FSMConfig live_fsm_config(int ood_alarm_frames) {
     cfg.initial_complete_ms = 350;
     cfg.stable_state_ms = 400;
     cfg.min_stable_frames = 5;
-    cfg.c_absent_duration_ms = 1200;
+    cfg.c_absent_duration_ms = 400;
     cfg.max_frame_gap_ms = 220;
     cfg.max_capture_age_ms = 600;
     cfg.hand_leave_stable_ms = 250;
     cfg.ood_alarm_frames = std::max(1, ood_alarm_frames);
+    cfg.unknown_alarm_frames = 3;
+    cfg.initial_non_complete_frames = 3;
     return cfg;
 }
 
 }  // namespace vision_internal
+
+FSMConfig LiveCameraEngine::current_live_fsm_config() const {
+    FSMConfig cfg = vision_internal::live_fsm_config(
+        label_classifier_.gate_config().alarm_streak_threshold
+    );
+    cfg.c_absent_duration_ms = std::clamp(configured_c_absent_ms_, 0, 5000);
+    cfg.stable_state_ms = std::clamp(configured_stable_state_ms_, 0, 10000);
+    cfg.min_stable_frames = std::clamp(configured_min_stable_frames_, 1, 100);
+    return cfg;
+}
 
 LiveCameraEngine::LiveCameraEngine(
     int device_index,
@@ -66,6 +78,9 @@ LiveCameraEngine::LiveCameraEngine(
         {"camera_online", false},
         {"camera_name", camera_name_},
         {"camera_device_id", camera_device_id_},
+        {"camera_device_path", camera_device_path_},
+        {"camera_vid", camera_vid_},
+        {"camera_pid", camera_pid_},
         {"backend", backend_},
         {"camera_width", width_},
         {"camera_height", height_},
@@ -105,6 +120,7 @@ LiveCameraEngine::LiveCameraEngine(
         {"operator_message", zh.operator_message},
         {"engineer_message", zh.engineer_message},
         {"c_timer_ms", 0},
+        {"c_absent_duration_ms", 400},
         {"cycle_id", nullptr},
         {"pipe_color", nullptr},
         {"operator_anon_id", evidence_policy_.operator_id},
@@ -132,6 +148,7 @@ LiveCameraEngine::LiveCameraEngine(
         {"work_mode", "strict"},
         {"hardware_3a", hardware_3a_status_},
         {"camera_optics", camera_optics_to_json(optics_config_)},
+        {"camera_usb_diagnostics", camera_usb_diagnostics_},
         {"tracked_objects", json::array()},
         {"tracked_label_box", nullptr},
         {"config_version", "ROI_V001"},
@@ -193,8 +210,85 @@ void LiveCameraEngine::update_config(const json& cfg) {
             state_["camera_device_id"] = cid;
         }
     }
+    if (cfg.contains("camera_width") && cfg["camera_width"].is_number_integer()) {
+        const int cw = cfg["camera_width"].get<int>();
+        if (cw >= 320 && cw <= 3840) {
+            requested_width_ = cw;
+        }
+    }
+    if (cfg.contains("camera_height") && cfg["camera_height"].is_number_integer()) {
+        const int ch = cfg["camera_height"].get<int>();
+        if (ch >= 240 && ch <= 2160) {
+            requested_height_ = ch;
+        }
+    }
     if (cfg.contains("roi_config_version") && cfg["roi_config_version"].is_string()) {
         state_["config_version"] = cfg["roi_config_version"].get<std::string>();
+    }
+    if (cfg.contains("workzone_roi") && cfg["workzone_roi"].is_array() && cfg["workzone_roi"].size() == 4) {
+        const auto& wz = cfg["workzone_roi"];
+        if (wz[0].is_number() && !wz[0].is_boolean() &&
+            wz[1].is_number() && !wz[1].is_boolean() &&
+            wz[2].is_number() && !wz[2].is_boolean() &&
+            wz[3].is_number() && !wz[3].is_boolean()) {
+            const Box parsed_wz{
+                wz[0].get<double>(),
+                wz[1].get<double>(),
+                wz[2].get<double>(),
+                wz[3].get<double>()
+            };
+            if (valid_box(parsed_wz)) {
+                configured_workzone_roi_ = parsed_wz;
+            }
+        }
+    }
+    if (cfg.contains("thresholds") && cfg["thresholds"].is_object()) {
+        const auto& thr = cfg["thresholds"];
+        if (thr.contains("c_absent_duration_ms") && thr["c_absent_duration_ms"].is_number() &&
+            !thr["c_absent_duration_ms"].is_boolean()) {
+            const int c_ms = std::clamp(
+                static_cast<int>(std::llround(thr["c_absent_duration_ms"].get<double>())),
+                0,
+                5000
+            );
+            configured_c_absent_ms_ = c_ms;
+            fsm_.set_c_absent_duration_ms(c_ms);
+            state_["c_absent_duration_ms"] = fsm_.config().c_absent_duration_ms;
+        }
+        if (thr.contains("stable_state_ms") && thr["stable_state_ms"].is_number() &&
+            !thr["stable_state_ms"].is_boolean()) {
+            const int st_ms = std::clamp(
+                static_cast<int>(std::llround(thr["stable_state_ms"].get<double>())),
+                0,
+                10000
+            );
+            configured_stable_state_ms_ = st_ms;
+            fsm_.set_stable_state_ms(st_ms);
+        }
+        if (thr.contains("min_stable_frames") && thr["min_stable_frames"].is_number() &&
+            !thr["min_stable_frames"].is_boolean()) {
+            const int min_f = std::clamp(
+                static_cast<int>(std::llround(thr["min_stable_frames"].get<double>())),
+                1,
+                100
+            );
+            configured_min_stable_frames_ = min_f;
+            fsm_.set_min_stable_frames(min_f);
+        }
+        if (thr.contains("label_min_confidence") && thr["label_min_confidence"].is_number() &&
+            !thr["label_min_confidence"].is_boolean()) {
+            const double v = thr["label_min_confidence"].get<double>();
+            if (std::isfinite(v)) {
+                configured_label_min_conf_ = std::clamp(v, 0.0, 1.0);
+            }
+        }
+        if (thr.contains("label_min_margin") && thr["label_min_margin"].is_number() &&
+            !thr["label_min_margin"].is_boolean()) {
+            const double v = thr["label_min_margin"].get<double>();
+            if (std::isfinite(v)) {
+                configured_label_min_margin_ = std::clamp(v, 0.0, 1.0);
+            }
+        }
     }
 }
 
@@ -226,18 +320,48 @@ std::string LiveCameraEngine::set_work_mode(const std::string& mode) {
     state_["work_mode"] = normalized;
 
     if (normalized == "debug") {
+        const bool was_alarm = alarm_latched_ || (fsm_.state() == FSMState::ALARM);
         alarm_latched_ = false;
         latched_reason_.reset();
+        latched_cycle_id_.reset();
         bare_hand_violation_streak_ = 0;
         hand_glove_detector_.reset_state();
         state_["alarm_latched"] = false;
         state_["bare_hand_violation"] = false;
+        if (was_alarm) {
+            fsm_ = InspectionFSM(current_live_fsm_config());
+            contact_tracker_.reset();
+            tube_aligner_.reset();
+            pass_target_lost_since_.reset();
+            active_cycle_tube_center_.reset();
+            active_cycle_pipe_color_.clear();
+            active_cycle_end_asymmetry_.reset();
+            last_emitted_dedup_key_.clear();
+            ++cycle_generation_;
+            pending_tracker_reset_ = true;
+            const auto zh = explain_reason_zh(std::string("WAITING_FOR_PART"), "WAITING");
+            state_["fsm_state"] = "WAIT_PART";
+            state_["outcome"] = "WAITING";
+            state_["result_reason"] = "WAITING_FOR_PART";
+            state_["operator_message"] = zh.operator_message;
+            state_["engineer_message"] = zh.engineer_message;
+            state_["cycle_id"] = nullptr;
+            state_["c_timer_ms"] = 0;
+            state_["c_absent_duration_ms"] = fsm_.config().c_absent_duration_ms;
+            state_["tube_align_failed"] = false;
+            state_["tube_alignment"] = tube_aligner_.last_status_json();
+            state_["hand_glove_detector"] = hand_glove_detector_.status_json();
+            state_["ood_rejected"] = false;
+            state_["ood_reason"] = nullptr;
+            state_["ood_energy"] = nullptr;
+            state_["ood_mahalanobis"] = nullptr;
+            state_["ood_streak"] = 0;
+            state_["updated_at_utc"] = utc_now_iso();
+        }
     } else if (prev_mode != "strict") {
         // Clear debug-earned PASS or partial debug cycle while preserving active ALARM latch
         if (!alarm_latched_ && fsm_.state() != FSMState::ALARM) {
-            fsm_ = InspectionFSM(
-                vision_internal::live_fsm_config(label_classifier_.gate_config().alarm_streak_threshold)
-            );
+            fsm_ = InspectionFSM(current_live_fsm_config());
             contact_tracker_.reset();
             tube_aligner_.reset();
             hand_glove_detector_.reset_state();
@@ -256,6 +380,7 @@ std::string LiveCameraEngine::set_work_mode(const std::string& mode) {
             state_["engineer_message"] = zh.engineer_message;
             state_["cycle_id"] = nullptr;
             state_["c_timer_ms"] = 0;
+            state_["c_absent_duration_ms"] = fsm_.config().c_absent_duration_ms;
             state_["view_valid"] = false;
         }
     }
@@ -295,9 +420,7 @@ json LiveCameraEngine::trigger_new_cycle(const std::string& pipe_color) {
     ++cycle_generation_;
     last_emitted_dedup_key_.clear();
     contact_tracker_.reset();
-    fsm_ = InspectionFSM(
-        vision_internal::live_fsm_config(label_classifier_.gate_config().alarm_streak_threshold)
-    );
+    fsm_ = InspectionFSM(current_live_fsm_config());
 
     const std::string cid = generate_live_cycle_id();
     FSMEvent ev{};
@@ -312,14 +435,15 @@ json LiveCameraEngine::trigger_new_cycle(const std::string& pipe_color) {
     state_["cycle_id"] = cid;
     state_["pipe_color"] = pipe_color;
     state_["operator_anon_id"] = evidence_policy_.operator_id;
-    state_["fsm_state"] = "WAIT_PART";
-    state_["outcome"] = "WAITING";
+    state_["fsm_state"] = fsm_.state_str();
+    state_["outcome"] = fsm_.outcome();
     state_["result_reason"] = "AUTHORIZED_RESET";
     state_["operator_message"] = zh.operator_message;
     state_["engineer_message"] = zh.engineer_message;
     state_["alarm_latched"] = false;
     state_["bare_hand_violation"] = false;
     state_["c_timer_ms"] = 0;
+    state_["c_absent_duration_ms"] = fsm_.config().c_absent_duration_ms;
     state_["tube_align_failed"] = false;
     tube_aligner_.reset();
     hand_glove_detector_.reset_state();

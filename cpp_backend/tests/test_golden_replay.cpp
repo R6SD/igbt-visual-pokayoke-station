@@ -307,7 +307,7 @@ int run_golden_replay(const std::filesystem::path& golden_dir) {
         }
         GREQ_EQ(st.value("outcome", ""), "PASS");
         GREQ_EQ(st.value("result_reason", ""), "C_REMOVED");
-        GREQ_EQ(st.value("c_timer_ms", 0), 1200);
+        GREQ_EQ(st.value("c_timer_ms", 0), 400);
         ++matched;
     }
 

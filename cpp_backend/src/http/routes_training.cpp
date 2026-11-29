@@ -374,6 +374,152 @@ void StationHttpServer::register_training_routes() {
         }
     }));
 
+    svr_.Post("/api/dataset/sample/:sample_id/relabel", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
+        const std::string sample_id = req.path_params.at("sample_id");
+        const json body = parse_json_body_or_throw(req);
+        if (!body.is_object() || !body.contains("label") || !body["label"].is_string()) {
+            throw DatabaseHttpError(422, "INVALID_RELABEL_PAYLOAD");
+        }
+        static const std::set<std::string> kAllowed = {"label", "physical_tube_id", "batch_id", "pipe_color"};
+        for (auto it = body.begin(); it != body.end(); ++it) {
+            if (kAllowed.find(it.key()) == kAllowed.end()) {
+                throw DatabaseHttpError(422, "EXTRA_FIELD_FORBIDDEN:" + it.key());
+            }
+        }
+        const std::string new_label = body["label"].get<std::string>();
+        if (std::find(kAllDatasetLabels.begin(), kAllDatasetLabels.end(), new_label) == kAllDatasetLabels.end()) {
+            throw DatabaseHttpError(422, "INVALID_SAMPLE_LABEL:" + new_label);
+        }
+        auto opt_str = [&](const char* k) -> std::optional<std::string> {
+            if (!body.contains(k) || body[k].is_null()) return std::nullopt;
+            if (!body[k].is_string()) throw DatabaseHttpError(422, std::string("INVALID_FIELD:") + k);
+            return body[k].get<std::string>();
+        };
+        auto new_color = opt_str("pipe_color");
+        if (new_color.has_value() && *new_color != "yellow" && *new_color != "blue") {
+            throw DatabaseHttpError(422, "INVALID_PIPE_COLOR:" + *new_color);
+        }
+        try {
+            send_json(res, 200, training_.update_sample_annotation(
+                sample_id,
+                new_label,
+                opt_str("physical_tube_id"),
+                opt_str("batch_id"),
+                new_color
+            ));
+        } catch (const std::out_of_range&) {
+            throw DatabaseHttpError(404, "SAMPLE_NOT_FOUND");
+        }
+    }));
+
+    svr_.Get("/api/dataset/inbox", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        const int limit = get_int_query(req, "limit", 100);
+        send_json(res, 200, training_.list_inbox_items(limit));
+    }));
+
+    svr_.Get("/api/dataset/inbox/:item_id/image", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        const std::string item_id = req.path_params.at("item_id");
+        static const std::regex kIdRe("^[A-Za-z0-9_-]{3,80}$");
+        if (!std::regex_match(item_id, kIdRe)) {
+            throw DatabaseHttpError(404, "INBOX_ITEM_NOT_FOUND");
+        }
+        auto img_path = training_.get_inbox_image_path(item_id);
+        std::vector<uint8_t> bytes;
+        if (!img_path.has_value() || !read_file_bytes(*img_path, bytes) || bytes.empty()) {
+            throw DatabaseHttpError(404, "INBOX_ITEM_NOT_FOUND");
+        }
+        res.status = 200;
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(reinterpret_cast<const char*>(bytes.data()), bytes.size(), "image/jpeg");
+    }));
+
+    svr_.Post("/api/dataset/inbox/capture", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
+        json body = req.body.empty() ? json::object() : parse_json_body_or_throw(req);
+        if (!body.is_object()) throw DatabaseHttpError(422, "INVALID_INBOX_CAPTURE_PAYLOAD");
+        static const std::set<std::string> kAllowed = {"reason", "pipe_color", "box"};
+        for (auto it = body.begin(); it != body.end(); ++it) {
+            if (kAllowed.find(it.key()) == kAllowed.end()) {
+                throw DatabaseHttpError(422, "EXTRA_FIELD_FORBIDDEN:" + it.key());
+            }
+        }
+        std::optional<Box> explicit_box;
+        if (body.contains("box")) {
+            explicit_box = validate_explicit_crop_box(body["box"]);
+        }
+        auto snap = camera_.get_atomic_capture(explicit_box, true);
+        if (!snap.has_frame() || snap.crop_bgr.empty()) {
+            throw DatabaseHttpError(503, "当前未获取到实时摄像头画面");
+        }
+        const std::string reason = body.value("reason", std::string("MANUAL_INBOX_FLAG"));
+        const std::string pred = snap.state.is_object() ? snap.state.value("label_status", std::string("unknown")) : "unknown";
+        const double conf = (snap.state.is_object() && snap.state.contains("label_confidence") &&
+                             snap.state["label_confidence"].is_number())
+                                ? snap.state["label_confidence"].get<double>()
+                                : 0.0;
+        std::string pipe_color = body.contains("pipe_color") && body["pipe_color"].is_string()
+                                     ? body["pipe_color"].get<std::string>()
+                                     : (snap.state.is_object() ? snap.state.value("pipe_color", std::string("yellow")) : "yellow");
+        if (pipe_color != "yellow" && pipe_color != "blue") pipe_color = "yellow";
+        send_json(res, 200, training_.enqueue_inbox_item(
+            snap.crop_bgr, pred, conf, reason, pipe_color, snap.crop_box
+        ));
+    }));
+
+    svr_.Post("/api/dataset/inbox/:item_id/approve", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
+        const std::string item_id = req.path_params.at("item_id");
+        const json body = parse_json_body_or_throw(req);
+        if (!body.is_object() || !body.contains("label") || !body["label"].is_string()) {
+            throw DatabaseHttpError(422, "INVALID_INBOX_APPROVE_PAYLOAD");
+        }
+        static const std::set<std::string> kAllowed = {
+            "label", "physical_tube_id", "batch_id", "pipe_color"
+        };
+        for (auto it = body.begin(); it != body.end(); ++it) {
+            if (kAllowed.find(it.key()) == kAllowed.end()) {
+                throw DatabaseHttpError(422, "EXTRA_FIELD_FORBIDDEN:" + it.key());
+            }
+        }
+        const std::string label = body["label"].get<std::string>();
+        if (std::find(kAllDatasetLabels.begin(), kAllDatasetLabels.end(), label) == kAllDatasetLabels.end()) {
+            throw DatabaseHttpError(422, "INVALID_SAMPLE_LABEL:" + label);
+        }
+        std::string pipe_color;
+        if (body.contains("pipe_color") && !body["pipe_color"].is_null()) {
+            if (!body["pipe_color"].is_string()) throw DatabaseHttpError(422, "INVALID_PIPE_COLOR");
+            pipe_color = body["pipe_color"].get<std::string>();
+            if (!pipe_color.empty() && pipe_color != "yellow" && pipe_color != "blue") {
+                throw DatabaseHttpError(422, "INVALID_PIPE_COLOR:" + pipe_color);
+            }
+        }
+        std::string tube_id;
+        if (body.contains("physical_tube_id") && !body["physical_tube_id"].is_null()) {
+            if (!body["physical_tube_id"].is_string()) throw DatabaseHttpError(422, "INVALID_PHYSICAL_TUBE_ID");
+            tube_id = body["physical_tube_id"].get<std::string>();
+        }
+        std::string batch_id;
+        if (body.contains("batch_id") && !body["batch_id"].is_null()) {
+            if (!body["batch_id"].is_string()) throw DatabaseHttpError(422, "INVALID_BATCH_ID");
+            batch_id = body["batch_id"].get<std::string>();
+        }
+        try {
+            send_json(res, 200, training_.approve_inbox_item(item_id, label, pipe_color, tube_id, batch_id));
+        } catch (const std::out_of_range&) {
+            throw DatabaseHttpError(404, "INBOX_ITEM_NOT_FOUND");
+        }
+    }));
+
+    svr_.Delete("/api/dataset/inbox/:item_id", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
+        try {
+            send_json(res, 200, training_.dismiss_inbox_item(req.path_params.at("item_id")));
+        } catch (const std::out_of_range&) {
+            throw DatabaseHttpError(404, "INBOX_ITEM_NOT_FOUND");
+        }
+    }));
+
     svr_.Get("/api/training/status", wrap_handler([this](const httplib::Request&, httplib::Response& res) {
         send_json(res, 200, training_.status());
     }));

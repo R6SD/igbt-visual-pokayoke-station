@@ -42,8 +42,8 @@ FSMState fsm_state_from_string(const std::string& name) {
 }
 
 void FSMConfig::validate() const {
-    if (c_absent_duration_ms != 1200) {
-        throw std::invalid_argument("C removal confirmation is fixed at 1200 ms by the process requirement.");
+    if (c_absent_duration_ms < 0 || c_absent_duration_ms > 5000) {
+        throw std::invalid_argument("c_absent_duration_ms must be within [0, 5000] ms.");
     }
     if (initial_complete_ms < 0 || stable_state_ms < 0 || min_stable_frames < 1) {
         throw std::invalid_argument("Initial/stable frame requirements are invalid.");
@@ -59,6 +59,12 @@ void FSMConfig::validate() const {
     }
     if (ood_alarm_frames < 1) {
         throw std::invalid_argument("OOD alarm frame threshold must be positive.");
+    }
+    if (unknown_alarm_frames < 1) {
+        throw std::invalid_argument("Unknown label alarm frame threshold must be positive.");
+    }
+    if (initial_non_complete_frames < 1) {
+        throw std::invalid_argument("Initial non-complete alarm frame threshold must be positive.");
     }
 }
 
@@ -200,6 +206,8 @@ void InspectionFSM::invalidate_geometry_evidence(
     const double now = now_monotonic.has_value() ? *now_monotonic : clock_();
     clear_stability();
     clear_c_timer();
+    unknown_streak_ = 0;
+    initial_bad_streak_ = 0;
     contact_seen_ = false;
     hand_left_start_.reset();
     hand_left_confirmed_ = false;
@@ -336,6 +344,8 @@ std::string InspectionFSM::handle_observation(const FSMEvent& event, double now)
     if (frame_reason.has_value()) {
         clear_stability();
         clear_c_timer();
+        unknown_streak_ = 0;
+        initial_bad_streak_ = 0;
         hand_left_start_.reset();
         hand_left_confirmed_ = false;
         resume_state_ = phase_for_resume();
@@ -375,6 +385,8 @@ std::string InspectionFSM::handle_observation(const FSMEvent& event, double now)
     if (event.ood_rejected || event.label_class == "ood_unknown") {
         clear_stability();
         clear_c_timer();
+        unknown_streak_ = 0;
+        initial_bad_streak_ = 0;
         ++ood_streak_;
         if (ood_streak_ >= config_.ood_alarm_frames) {
             transition_to(FSMState::ALARM, "STATE_OOD_UNKNOWN", event.kind, now, event.capture_monotonic_s, event.frame_id);
@@ -387,20 +399,32 @@ std::string InspectionFSM::handle_observation(const FSMEvent& event, double now)
     if (event.label_class == "unknown") {
         clear_stability();
         clear_c_timer();
-        transition_to(FSMState::ALARM, "ALARM_UNKNOWN_LABEL", event.kind, now, event.capture_monotonic_s, event.frame_id);
-        return "ALARM_UNKNOWN_LABEL";
+        initial_bad_streak_ = 0;
+        ++unknown_streak_;
+        if (unknown_streak_ >= config_.unknown_alarm_frames) {
+            transition_to(FSMState::ALARM, "ALARM_UNKNOWN_LABEL", event.kind, now, event.capture_monotonic_s, event.frame_id);
+            return "ALARM_UNKNOWN_LABEL";
+        }
+        return "UNKNOWN_LABEL_HOLD";
     }
+    unknown_streak_ = 0;
 
     const double cap_s = event.capture_monotonic_s.value();
 
     if (state_ == FSMState::VERIFY_INITIAL) {
         if (event.label_class != "complete") {
-            const std::string code = (event.label_class == "absent")
-                                         ? "INITIAL_LABEL_ABSENT"
-                                         : "INITIAL_LABEL_NOT_COMPLETE";
-            transition_to(FSMState::ALARM, code, event.kind, now, event.capture_monotonic_s, event.frame_id);
-            return code;
+            clear_stability();
+            ++initial_bad_streak_;
+            if (initial_bad_streak_ >= config_.initial_non_complete_frames) {
+                const std::string code = (event.label_class == "absent")
+                                             ? "INITIAL_LABEL_ABSENT"
+                                             : "INITIAL_LABEL_NOT_COMPLETE";
+                transition_to(FSMState::ALARM, code, event.kind, now, event.capture_monotonic_s, event.frame_id);
+                return code;
+            }
+            return "VERIFYING_INITIAL_NON_COMPLETE";
         }
+        initial_bad_streak_ = 0;
         const bool stable = observe_stable("complete", cap_s);
         const double elapsed_ms = stable_elapsed_ms(cap_s);
         if (stable && elapsed_ms + 1e-6 >= static_cast<double>(config_.initial_complete_ms)) {
@@ -410,6 +434,7 @@ std::string InspectionFSM::handle_observation(const FSMEvent& event, double now)
         }
         return "VERIFYING_INITIAL_COMPLETE";
     }
+    initial_bad_streak_ = 0;
 
     if (state_ != FSMState::READY &&
         state_ != FSMState::INSPECTING &&
@@ -480,6 +505,10 @@ std::string InspectionFSM::handle_observation(const FSMEvent& event, double now)
                 c_absent_start_ = cap_s;
                 c_absent_last_ = cap_s;
                 transition_to(FSMState::VERIFY_C_ABSENT, "C_ABSENT_TIMER_STARTED", event.kind, now, event.capture_monotonic_s, event.frame_id);
+                if (config_.c_absent_duration_ms == 0) {
+                    transition_to(FSMState::PASS, "C_REMOVED", event.kind, now, event.capture_monotonic_s, event.frame_id);
+                    return "C_REMOVED";
+                }
             } else {
                 if (!c_absent_last_.has_value() ||
                     (cap_s - *c_absent_last_) * 1000.0 > static_cast<double>(config_.max_frame_gap_ms)) {
@@ -566,6 +595,8 @@ std::string InspectionFSM::invalidate(
 ) {
     clear_stability();
     clear_c_timer();
+    unknown_streak_ = 0;
+    initial_bad_streak_ = 0;
     hand_left_start_.reset();
     hand_left_confirmed_ = false;
     if (!preserve_contact) {
@@ -616,6 +647,8 @@ void InspectionFSM::clear_cycle_data() {
     hand_left_confirmed_ = false;
     resume_state_ = FSMState::VERIFY_INITIAL;
     ood_streak_ = 0;
+    unknown_streak_ = 0;
+    initial_bad_streak_ = 0;
     clear_stability();
     clear_c_timer();
 }
@@ -706,10 +739,10 @@ ReasonExplanationZh explain_reason_zh(
         {"INITIAL_COMPLETE_CONFIRMED", {"初始标签核验通过，请执行划除 / 遮挡 / 移除标签动作", "初始完整标签连续稳定达标，进入作业监测"}},
         {"INSPECTION_STARTED", {"正在监测标签处置动作（A划除 / B遮挡 / C撕除）", "作业监测阶段已激活"}},
         {"HAND_CONTACT_CANDIDATE", {"检测到防静电手套进入标签接触区，请在处置后移开双手", "2D视觉邻近代理触发接触候选，等待手部离开核验"}},
-        {"C_ABSENT_TIMER_STARTED", {"检测到标签已移除，请保持平稳 1.2 秒完成确认", "C类脱落确认计时启动（1200 ms 连续窗口）"}},
+        {"C_ABSENT_TIMER_STARTED", {"检测到标签已移除，正在完成稳定防抖确认", "C类脱落确认计时启动（可配置连续缺失窗口）"}},
         {"A_CROSSED_OUT", {"放行通过（A类·标签已划除）", "A类划除状态连续稳定达标，防呆判定通过"}},
         {"B_COVERED", {"放行通过（B类·标签已遮挡）", "B类遮挡状态连续稳定达标，防呆判定通过"}},
-        {"C_REMOVED", {"放行通过（C类·标签已移除满 1.2s）", "接触候选后手部离开且标签连续缺失满 1200 ms，判定通过"}},
+        {"C_REMOVED", {"放行通过（C类·标签已移除确认）", "接触候选后手部离开且标签连续缺失达标，判定通过"}},
         {"BARE_HAND_VIOLATION", {"违规报警：检测到裸手触碰料管！请立即佩戴防静电手套并由工程师复位", "车间严格模式下触发裸手接触料管/标签 SOP 闭锁报警"}},
         {"TUBE_SWAP_SUSPECTED", {"防呆闭锁：检测到中途疑似掉包或更换料管！请核查后由工程师复位", "活跃检测周期内检出料管颜色突变或质心非连续跳变，触发防掉包闭锁"}},
         {"BARE_HAND_WARNING_NO_GLOVE", {"提示：检测到未佩戴防静电手套，请穿戴合规手套后再持管作业", "视野内检出裸手皮肤区域，尚未触碰料管"}},

@@ -161,6 +161,28 @@ void StationHttpServer::wire_camera_callbacks() {
             }
         }
     );
+
+    camera_.set_hard_case_callback(
+        [this](const cv::Mat& crop_bgr,
+               const std::string& predicted_label,
+               double confidence,
+               const std::string& reason,
+               const std::string& pipe_color,
+               std::optional<Box> frame_box) {
+            try {
+                training_.enqueue_inbox_item(
+                    crop_bgr,
+                    predicted_label,
+                    confidence,
+                    reason,
+                    pipe_color,
+                    frame_box
+                );
+            } catch (const std::exception& exc) {
+                std::fprintf(stderr, "[StationHttpServer] Hard-case inbox enqueue skipped: %s\n", exc.what());
+            }
+        }
+    );
 }
 
 json StationHttpServer::apply_validity_gate(json state) {
@@ -465,6 +487,64 @@ void StationHttpServer::register_station_routes() {
         res.set_content(reinterpret_cast<const char*>(jpg.data()), jpg.size(), "image/jpeg");
     }));
 
+    svr_.Get("/api/camera/devices", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        bool rescan = true;
+        if (req.has_param("rescan")) {
+            const std::string val = req.get_param_value("rescan");
+            rescan = (val != "0" && val != "false" && val != "FALSE");
+        }
+        send_json(res, 200, camera_.list_camera_devices(rescan));
+    }));
+
+    svr_.Post("/api/camera/select", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
+        const std::string actor = auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
+        const json body = parse_json_body_or_throw(req);
+        if (!body.is_object()) {
+            throw DatabaseHttpError(422, "INVALID_CAMERA_SELECT_PAYLOAD");
+        }
+        static const std::set<std::string> kAllowed = {"device_path", "width", "height"};
+        for (auto it = body.begin(); it != body.end(); ++it) {
+            if (kAllowed.find(it.key()) == kAllowed.end()) {
+                throw DatabaseHttpError(422, "EXTRA_FIELD_FORBIDDEN:" + it.key());
+            }
+        }
+        if (!body.contains("device_path") || !body["device_path"].is_string()) {
+            throw DatabaseHttpError(422, "INVALID_CAMERA_DEVICE_PATH");
+        }
+        const std::string device_path = body["device_path"].get<std::string>();
+        if (device_path.empty() || device_path.size() > 512) {
+            throw DatabaseHttpError(422, "INVALID_CAMERA_DEVICE_PATH");
+        }
+
+        const json cur_cfg = db_.get_config();
+        int width = cur_cfg.value("camera_width", kDefaultCameraWidth);
+        int height = cur_cfg.value("camera_height", kDefaultCameraHeight);
+        if (body.contains("width")) {
+            if (!body["width"].is_number_integer() || body["width"].is_boolean()) {
+                throw DatabaseHttpError(422, "INVALID_CAMERA_WIDTH");
+            }
+            width = body["width"].get<int>();
+        }
+        if (body.contains("height")) {
+            if (!body["height"].is_number_integer() || body["height"].is_boolean()) {
+                throw DatabaseHttpError(422, "INVALID_CAMERA_HEIGHT");
+            }
+            height = body["height"].get<int>();
+        }
+        if (width < 320 || width > 3840 || height < 240 || height > 2160) {
+            throw DatabaseHttpError(422, "CAMERA_DIMENSIONS_OUT_OF_RANGE");
+        }
+
+        const json saved_cfg = db_.update_camera_binding(device_path, width, height, actor);
+        const json selected = camera_.select_camera_device(device_path, width, height);
+        camera_.update_config(saved_cfg);
+        send_json(res, 200, json{
+            {"selected", selected},
+            {"config", saved_cfg},
+            {"devices", camera_.list_camera_devices(false)}
+        });
+    }));
+
     svr_.Post("/api/camera/capture", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
         auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
         auto snap = camera_.get_atomic_capture(std::nullopt, false);
@@ -528,7 +608,10 @@ void StationHttpServer::register_station_routes() {
         const std::string actor = auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
         const json body = parse_json_body_or_throw(req);
         const json saved = db_.save_camera_optics(body, actor);
-        json out = camera_.set_camera_optics(camera_optics_from_json(saved), true);
+        json out = camera_.set_camera_optics(
+            camera_optics_from_json(saved),
+            saved.value("calibrated", false)
+        );
         red_rabbit_.trigger_challenge("MODEL_OR_OPTICS_CHANGE", "", actor);
         out["updated_at_utc"] = saved.value("updated_at_utc", json(nullptr));
         out["changed_by"] = saved.value("changed_by", json(nullptr));
@@ -553,13 +636,20 @@ void StationHttpServer::register_station_routes() {
             throw DatabaseHttpError(422, "UNSUPPORTED_SCENARIO:" + scenario);
         }
 
-        if (camera_.camera_online() && scenario == "reset") {
+        if (scenario == "reset") {
             {
                 std::lock_guard<std::mutex> lk(state_mutex_);
                 sim_override_until_mono_ = 0.0;
             }
-            json st = apply_validity_gate(camera_.trigger_new_cycle());
-            st["online"] = true;
+            const bool cam_online = camera_.camera_online();
+            json st = camera_.trigger_new_cycle();
+            if (cam_online) {
+                st = apply_validity_gate(std::move(st));
+                st["online"] = true;
+            } else {
+                st = apply_validity_gate(build_offline_live_state());
+                db_.set_persisted_station_state(st);
+            }
             send_json(res, 200, db_.attach_latest_evidence_and_summary(std::move(st)));
             return;
         }

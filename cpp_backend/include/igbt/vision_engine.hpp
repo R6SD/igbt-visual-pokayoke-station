@@ -5,6 +5,8 @@
 #include <igbt/evidence/evidence_policy.hpp>
 #include <igbt/evidence/watermark_renderer.hpp>
 #include <igbt/fsm.hpp>
+#include <igbt/vision/frame_denoiser.hpp>
+#include <igbt/vision/camera_enumerator.hpp>
 #include <igbt/vision/hand_glove_detector.hpp>
 #include <igbt/vision/label_ood_classifier.hpp>
 #include <igbt/vision/tube_geometry.hpp>
@@ -218,6 +220,9 @@ struct CameraOpticsConfig {
     int focus{-1};
     int wb_temperature{-1};
     int backlight_comp{0};
+    int sharpness_pct{15};
+    int powerline_hz{50};
+    std::string denoise_mode{"balanced"};
     bool calibrated{false};
 };
 
@@ -270,6 +275,17 @@ public:
         std::optional<Box> frame_box
     )>;
 
+    // Callback invoked on gray-zone / OOD frames for Active Learning inbox:
+    // (crop_bgr, predicted_label, confidence, reason, pipe_color, frame_box)
+    using HardCaseCallback = std::function<void(
+        const cv::Mat& crop_bgr,
+        const std::string& predicted_label,
+        double confidence,
+        const std::string& reason,
+        const std::string& pipe_color,
+        std::optional<Box> frame_box
+    )>;
+
     using ConfigLoader = std::function<json()>;
 
     explicit LiveCameraEngine(
@@ -318,6 +334,14 @@ public:
         double mean_lum,
         double over_frac,
         double p95_lum
+    );
+
+    static void measure_workzone_exposure(
+        const cv::Mat& bgr,
+        double& mean_lum,
+        double& over_frac,
+        double& p95_lum,
+        const Box& workzone_roi = Box{0.04, 0.04, 0.96, 0.96}
     );
 
     void set_optics_persist_callback(OpticsPersistCallback cb);
@@ -383,6 +407,7 @@ public:
     AutoCaptureConfig set_auto_capture(const AutoCaptureConfig& cfg);
     AutoCaptureConfig get_auto_capture() const;
     void set_auto_sample_callback(AutoSampleCallback cb);
+    void set_hard_case_callback(HardCaseCallback cb);
     void set_evidence_root(const std::filesystem::path& root);
     json async_evidence_stats() const;
     void stop_async_writer();
@@ -403,6 +428,10 @@ public:
         const std::string& reason = "MANUAL_CAPTURE",
         int jpeg_quality = 92
     ) const;
+
+    // Windows DirectShow camera auto-enumeration & hot-rebind
+    json list_camera_devices(bool rescan = true);
+    json select_camera_device(const std::string& device_id_or_path, int width = kDefaultCameraWidth, int height = kDefaultCameraHeight);
 
     // Thread-safe state, atomic capture & MJPEG streaming
     json get_state_json() const;
@@ -492,6 +521,13 @@ private:
         bool allow_converge_readback,
         const std::string& status_label
     );
+    static json apply_hw_optics_with_universal(
+        cv::VideoCapture& cap,
+        const std::string& resolved_device_path,
+        CameraOpticsConfig& optics,
+        bool allow_converge_readback,
+        const std::string& status_label
+    );
 
     std::tuple<ROISet, json, std::string, json> active_rois_and_thresholds() const;
     std::tuple<bool, bool, std::vector<std::string>> evaluate_live_calibration(
@@ -510,21 +546,26 @@ private:
         int sw,
         int sh,
         bool already_locked,
-        bool extra_glove_present = false
+        bool extra_glove_present = false,
+        const Box& workzone_roi = Box{0.04, 0.04, 0.96, 0.96}
     ) const;
 
     Box project_label_window(const Box& tube_box) const;
     TrackResult track_dynamic_targets(
         const cv::Mat& frame,
         const std::string& work_mode,
-        const std::optional<double>& calibrated_tube_height_norm = std::nullopt
+        const std::optional<double>& calibrated_tube_height_norm = std::nullopt,
+        const Box& workzone_roi = Box{0.04, 0.04, 0.96, 0.96}
     );
     ClassificationResult classify_live_label_roi(
         const cv::Mat& crop,
         bool target_locked,
         bool contact_seen,
-        bool label_occluded
+        bool label_occluded,
+        double label_min_conf = 0.80,
+        double label_min_margin = 0.0
     );
+    FSMConfig current_live_fsm_config() const;
 
     std::tuple<std::vector<uint8_t>, std::vector<uint8_t>, cv::Mat> draw_hud(
         const cv::Mat& frame,
@@ -641,11 +682,18 @@ private:
 
     std::unordered_map<std::string, cv::Mat> badge_cache_;
 
-    std::string camera_name_{"HD Pro Webcam C920"};
+    std::string camera_name_{"未检测到相机"};
     std::string camera_device_id_{"CAM_STATION_01"};
+    std::string camera_device_path_;
+    std::string camera_vid_;
+    std::string camera_pid_;
     std::string backend_{"DSHOW"};
     int width_{kDefaultCameraWidth};
     int height_{kDefaultCameraHeight};
+    int requested_width_{kDefaultCameraWidth};
+    int requested_height_{kDefaultCameraHeight};
+    uint64_t camera_reopen_generation_{0};
+    std::vector<vision::CameraDeviceInfo> cached_camera_devices_;
     double fps_{0.0};
     bool camera_online_{false};
     double simulation_override_until_{0.0};
@@ -678,7 +726,9 @@ private:
     int64_t frame_id_{0};
     std::deque<double> fps_times_;
 
-    // Dynamic tracking buffers (capture thread only)
+    // Dynamic tracking & universal real-time denoise (capture thread only)
+    vision::FrameDenoiser frame_denoiser_;
+    double denoise_ms_{0.0};
     cv::Mat bg_small_;
     cv::Mat prev_small_;
     std::optional<Box> tracked_label_box_;
@@ -736,11 +786,29 @@ private:
     int burst_post_frames_{10};
     int burst_input_fps_{5};
     cv::Mat last_auto_capture_gray_small_;
+    HardCaseCallback hard_case_callback_;
+    double last_hardcase_enqueue_mono_{0.0};
     std::optional<std::pair<double, double>> active_cycle_tube_center_;
     std::string active_cycle_pipe_color_;
     std::optional<double> active_cycle_end_asymmetry_;
     int bare_hand_violation_streak_{0};
     int consecutive_detach_count_{0};
+    uint64_t camera_reopen_count_{0};
+    json camera_usb_diagnostics_{
+        {"opened_backend", "DSHOW"},
+        {"actual_width", 0},
+        {"actual_height", 0},
+        {"actual_fps", 0.0},
+        {"actual_fourcc", ""},
+        {"reopen_count", 0},
+        {"consecutive_detach_count", 0}
+    };
+    int configured_c_absent_ms_{400};
+    int configured_stable_state_ms_{400};
+    int configured_min_stable_frames_{5};
+    double configured_label_min_conf_{0.80};
+    double configured_label_min_margin_{0.0};
+    Box configured_workzone_roi_{0.04, 0.04, 0.96, 0.96};
     std::atomic<int64_t> last_vision_tick_ms_{0};
     vision::TubeGeometryAligner tube_aligner_;
     vision::HandGloveDetector hand_glove_detector_;

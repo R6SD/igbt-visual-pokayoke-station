@@ -114,6 +114,27 @@ public:
 
     std::optional<std::filesystem::path> get_sample_image_path(const std::string& sample_id) const;
 
+    // Active Learning Hard-Case Inbox (_inbox/)
+    std::filesystem::path inbox_dir() const;
+    json enqueue_inbox_item(
+        const cv::Mat& crop_bgr,
+        const std::string& predicted_label,
+        double confidence,
+        const std::string& reason,
+        const std::string& pipe_color = "yellow",
+        std::optional<Box> frame_box = std::nullopt
+    );
+    json list_inbox_items(int limit = 100) const;
+    std::optional<std::filesystem::path> get_inbox_image_path(const std::string& item_id) const;
+    json approve_inbox_item(
+        const std::string& item_id,
+        const std::string& label,
+        const std::string& pipe_color = "",
+        const std::string& tube_id = "",
+        const std::string& batch_id = ""
+    );
+    json dismiss_inbox_item(const std::string& item_id);
+
     // Pure C++ OpenCV ANN_MLP Training & ONNX Import
     json status() const;
     json get_training_status() const { return status(); }

@@ -15,9 +15,28 @@
 
 namespace igbt {
 
+namespace training_internal {
+
+struct ResumeCandidateInfo {
+    std::string version;
+    std::filesystem::path xml_path;
+    std::vector<std::string> seen_groups;
+    std::vector<std::string> seen_samples;
+    std::vector<std::string> seen_images;
+    std::vector<std::string> seen_sources;
+};
+
+std::vector<ResumeCandidateInfo> collect_resume_candidates(
+    const std::filesystem::path& runs_root,
+    const std::filesystem::path& exclude_run_dir,
+    std::vector<std::string>& rejections
+);
+std::string build_incremental_holdout_error(const std::vector<std::string>& rejections);
+
+}  // namespace training_internal
+
 namespace {
 
-using training_internal::extract_json_str_set;
 using training_internal::label_class_index;
 using training_internal::read_json_file;
 using training_internal::round_to;
@@ -213,53 +232,21 @@ void TrainingManager::run_training_worker(
         std::optional<GroupSplit> chosen_split;
 
         if (resume_from_latest) {
-            const auto r_dir = runs_dir();
-            std::error_code ec;
-            struct XmlCandidate {
-                std::filesystem::file_time_type mtime;
-                std::filesystem::path xml_path;
-            };
-            std::vector<XmlCandidate> prev_xmls;
-            if (std::filesystem::is_directory(r_dir, ec)) {
-                for (const auto& entry : std::filesystem::directory_iterator(r_dir, ec)) {
-                    std::error_code d_ec;
-                    if (!entry.is_directory(d_ec) || entry.path() == run_dir) continue;
-                    const auto candidate = entry.path() / L"label_classifier.xml";
-                    if (std::filesystem::is_regular_file(candidate, d_ec)) {
-                        const auto mt = std::filesystem::last_write_time(candidate, d_ec);
-                        if (!d_ec) prev_xmls.push_back({mt, candidate});
-                    }
-                }
-            }
-            std::sort(prev_xmls.begin(), prev_xmls.end(), [](const XmlCandidate& a, const XmlCandidate& b) {
-                return a.mtime > b.mtime;
-            });
-
             std::vector<std::string> rejections;
-            for (const auto& cand : prev_xmls) {
-                const std::string cand_ver = path_to_utf8(cand.xml_path.parent_path().filename());
-                const auto meta_opt = read_json_file(cand.xml_path.parent_path() / L"metrics.json");
-                if (!meta_opt.has_value() || !meta_opt->is_object()) {
-                    rejections.push_back(cand_ver + "(缺少历史训练溯源)");
-                    continue;
-                }
-                const json& meta = *meta_opt;
-                auto seen_grp = extract_json_str_set(meta, {"seen_groups", "train_groups"}, true, false);
-                auto seen_smp = extract_json_str_set(meta, {"seen_sample_ids", "train_sample_ids"}, false, false);
-                auto seen_img = extract_json_str_set(meta, {"seen_image_digests", "train_image_digests"}, false, true);
-                auto seen_src = extract_json_str_set(meta, {"seen_source_digests", "train_source_digests"}, false, true);
-
-                if (seen_grp.empty() && seen_smp.empty() && seen_img.empty()) {
-                    rejections.push_back(cand_ver + "(缺少历史训练分组溯源)");
-                    continue;
-                }
-
+            auto candidates = training_internal::collect_resume_candidates(runs_dir(), run_dir, rejections);
+            for (auto& cand : candidates) {
                 GroupSplit cand_split;
                 try {
                     auto rows_copy = snapshotted_rows;
-                    cand_split = select_group_split(rows_copy, seen_grp, seen_smp, seen_img, seen_src);
+                    cand_split = select_group_split(
+                        rows_copy,
+                        cand.seen_groups,
+                        cand.seen_samples,
+                        cand.seen_images,
+                        cand.seen_sources
+                    );
                 } catch (const std::exception& split_ex) {
-                    rejections.push_back(cand_ver + "(" + split_ex.what() + ")");
+                    rejections.push_back(cand.version + "(" + split_ex.what() + ")");
                     continue;
                 }
 
@@ -276,25 +263,17 @@ void TrainingManager::run_training_worker(
                 if (ls_int.at<int>(0) != 64 || ls_int.at<int>(3) != 4) continue;
 
                 mlp = loaded_mlp;
-                resumed_from = cand_ver;
-                resumed_seen_groups = std::move(seen_grp);
-                resumed_seen_samples = std::move(seen_smp);
-                resumed_seen_images = std::move(seen_img);
-                resumed_seen_sources = std::move(seen_src);
+                resumed_from = std::move(cand.version);
+                resumed_seen_groups = std::move(cand.seen_groups);
+                resumed_seen_samples = std::move(cand.seen_samples);
+                resumed_seen_images = std::move(cand.seen_images);
+                resumed_seen_sources = std::move(cand.seen_sources);
                 chosen_split = std::move(cand_split);
                 break;
             }
 
             if (resumed_from.empty() && !rejections.empty()) {
-                std::string joined;
-                for (std::size_t i = 0; i < rejections.size(); ++i) {
-                    if (i > 0) joined += "；";
-                    joined += rejections[i];
-                }
-                throw std::invalid_argument(
-                    "无法在不泄漏验证/测试留出集的前提下继续增量微调：" + joined +
-                    "。请补充未训练过的独立料管组，或关闭增量微调从零训练。"
-                );
+                throw std::invalid_argument(training_internal::build_incremental_holdout_error(rejections));
             }
         }
 
@@ -333,24 +312,35 @@ void TrainingManager::run_training_worker(
             throw std::runtime_error("有效训练特征样本不足 4 张，无法训练 ANN_MLP");
         }
 
-        auto build_eval_set = [](const std::vector<ManifestRow>& eval_rows) {
+        struct EvalSetData {
             std::vector<cv::Mat> feats;
             std::vector<int> labels;
-            feats.reserve(eval_rows.size());
-            labels.reserve(eval_rows.size());
+            std::vector<const ManifestRow*> rows;
+        };
+
+        auto build_eval_set = [](const std::vector<ManifestRow>& eval_rows) {
+            EvalSetData out;
+            out.feats.reserve(eval_rows.size());
+            out.labels.reserve(eval_rows.size());
+            out.rows.reserve(eval_rows.size());
             for (const auto& r : eval_rows) {
                 const int cls_idx = label_class_index(r.label);
                 if (cls_idx < 0) continue;
                 cv::Mat img = imread_unicode(r.abs_path, cv::IMREAD_COLOR);
                 if (img.empty()) continue;
-                feats.push_back(extract_label_features(img));
-                labels.push_back(cls_idx);
+                out.feats.push_back(extract_label_features(img));
+                out.labels.push_back(cls_idx);
+                out.rows.push_back(&r);
             }
-            return std::make_pair(std::move(feats), std::move(labels));
+            return out;
         };
 
-        auto [val_feats, val_labels] = build_eval_set(split.val_rows);
-        auto [test_feats, test_labels] = build_eval_set(split.test_rows);
+        const EvalSetData val_set = build_eval_set(split.val_rows);
+        const EvalSetData test_set = build_eval_set(split.test_rows);
+        const auto& val_feats = val_set.feats;
+        const auto& val_labels = val_set.labels;
+        const auto& test_feats = test_set.feats;
+        const auto& test_labels = test_set.labels;
         if (val_feats.empty() || test_feats.empty()) {
             throw std::runtime_error("验证集或测试集图像读取为空");
         }
@@ -477,6 +467,76 @@ void TrainingManager::run_training_worker(
 
         const EvalSummary val_final = evaluate_mlp(reloaded_mlp, val_feats, val_labels);
         const EvalSummary test_final = evaluate_mlp(reloaded_mlp, test_feats, test_labels);
+
+        struct HoldoutPredEntry {
+            std::string sample_id;
+            std::string true_label;
+            std::string pred_label;
+            double confidence{0.0};
+            double margin{0.0};
+            bool is_error{false};
+        };
+        std::vector<HoldoutPredEntry> pred_entries;
+        pred_entries.reserve(test_feats.size());
+        cv::Mat raw_eval_out;
+        for (std::size_t i = 0; i < test_feats.size(); ++i) {
+            reloaded_mlp->predict(test_feats[i], raw_eval_out);
+            std::array<double, 4> logits{};
+            double max_l = -1e9;
+            int best_c = 0;
+            for (int c = 0; c < 4; ++c) {
+                const float raw_v = raw_eval_out.at<float>(0, c);
+                logits[static_cast<std::size_t>(c)] = std::isfinite(raw_v) ? static_cast<double>(raw_v) : -1.0;
+                if (logits[static_cast<std::size_t>(c)] > max_l) {
+                    max_l = logits[static_cast<std::size_t>(c)];
+                    best_c = c;
+                }
+            }
+            std::array<double, 4> probs{};
+            double sum_exp = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                probs[static_cast<std::size_t>(c)] = std::exp(logits[static_cast<std::size_t>(c)] - max_l);
+                sum_exp += probs[static_cast<std::size_t>(c)];
+            }
+            if (sum_exp > 0.0) {
+                for (double& p : probs) p /= sum_exp;
+            }
+            std::array<double, 4> sorted_probs = probs;
+            std::sort(sorted_probs.begin(), sorted_probs.end(), std::greater<double>());
+            const double top1 = sorted_probs[0];
+            const double top2 = sorted_probs[1];
+            const int t_idx = test_labels[i];
+            const ManifestRow* row_ptr = test_set.rows[i];
+            HoldoutPredEntry item;
+            item.sample_id = row_ptr ? row_ptr->sample_id : "";
+            item.true_label = kLabelClasses[static_cast<std::size_t>(std::clamp(t_idx, 0, 3))];
+            item.pred_label = kLabelClasses[static_cast<std::size_t>(std::clamp(best_c, 0, 3))];
+            item.confidence = round_to(top1, 4);
+            item.margin = round_to(top1 - top2, 4);
+            item.is_error = (best_c != t_idx);
+            pred_entries.push_back(std::move(item));
+        }
+        std::sort(pred_entries.begin(), pred_entries.end(), [](const HoldoutPredEntry& a, const HoldoutPredEntry& b) {
+            if (a.is_error != b.is_error) return a.is_error > b.is_error;
+            if (std::abs(a.margin - b.margin) > 1e-6) return a.margin < b.margin;
+            return a.sample_id < b.sample_id;
+        });
+        if (pred_entries.size() > 60) {
+            pred_entries.resize(60);
+        }
+        json holdout_predictions = json::array();
+        for (const auto& pe : pred_entries) {
+            if (pe.sample_id.empty()) continue;
+            holdout_predictions.push_back(json{
+                {"sample_id", pe.sample_id},
+                {"true_label", pe.true_label},
+                {"pred_label", pe.pred_label},
+                {"confidence", pe.confidence},
+                {"margin", pe.margin},
+                {"is_error", pe.is_error},
+                {"image_url", "/api/dataset/sample/" + pe.sample_id + "/image"}
+            });
+        }
         const std::string xml_sha = sha256_hex(disk_xml_bytes);
         const std::string xml_path_str = path_to_utf8(xml_path);
         const double elapsed_s = round_to(std::max(0.01, monotonic_seconds() - t_start), 2);
@@ -554,6 +614,7 @@ void TrainingManager::run_training_worker(
                 {"labels", kLabelClasses},
                 {"matrix", cm_rows},
             }},
+            {"holdout_predictions", std::move(holdout_predictions)},
             {"complete_false_accept_total", test_final.complete_false_accept},
             {"onnx_max_abs_diff", round_to(max_abs_diff, 7)},
             {"onnx_parity_ok", parity_ok},

@@ -124,7 +124,7 @@ public:
     const MesSyncWorker& mes_worker() const noexcept { return *mes_worker_; }
     httplib::Server& raw_server() noexcept { return svr_; }
 
-    static constexpr int kMaxConcurrentMjpegStreams = 6;
+    static constexpr int kMaxConcurrentMjpegStreams = 10;
 
     static std::filesystem::path detect_default_package_root();
     static std::filesystem::path detect_default_data_dir();

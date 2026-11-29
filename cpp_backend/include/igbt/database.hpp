@@ -88,6 +88,7 @@ public:
     // Configuration CRUD (config_current + configuration_history)
     json get_config() const;
     json update_config(const json& payload, const std::string& actor);
+    json update_camera_binding(const std::string& device_id, int width, int height, const std::string& actor);
     json list_config_history(int limit = 50) const;
 
     // Hardware Camera Optics CRUD (camera_optics singleton)

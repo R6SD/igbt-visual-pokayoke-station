@@ -20,6 +20,42 @@ using http_internal::send_json;
 using http_internal::to_lower_ascii;
 using http_internal::wrap_handler;
 
+namespace {
+
+std::filesystem::path resolve_data_subpath_or_throw(
+    const std::filesystem::path& data_dir,
+    const std::string& raw_path,
+    const char* err_code
+) {
+    if (raw_path.empty() || raw_path.find('\0') != std::string::npos || data_dir.empty()) {
+        throw DatabaseHttpError(422, err_code);
+    }
+    const std::filesystem::path parsed = path_from_utf8(raw_path);
+    for (const auto& comp : parsed) {
+        if (comp == "..") {
+            throw DatabaseHttpError(422, err_code);
+        }
+    }
+
+    std::filesystem::path candidate = parsed;
+    if (parsed.is_relative() && !parsed.has_root_name() && !parsed.has_root_directory()) {
+        candidate = data_dir / "models" / parsed;
+    }
+
+    std::error_code ec;
+    const auto base_canon = std::filesystem::weakly_canonical(data_dir, ec);
+    if (ec) {
+        throw DatabaseHttpError(422, err_code);
+    }
+    const auto target_canon = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec || target_canon == base_canon || !is_path_within(base_canon, target_canon)) {
+        throw DatabaseHttpError(422, err_code);
+    }
+    return target_canon;
+}
+
+}  // namespace
+
 void StationHttpServer::register_model_routes() {
     svr_.Post("/api/models", wrap_handler([this](const httplib::Request& req, httplib::Response& res) {
         const std::string actor = auth_.require_admin_token(get_opt_header(req, "X-Admin-Token"));
@@ -150,10 +186,9 @@ void StationHttpServer::register_model_routes() {
             frame_stride = std::clamp(body["frame_stride"].get<int>(), 1, 8);
         }
 
-        std::filesystem::path target_path = path_from_utf8(raw_path);
-        if (target_path.is_relative() && !options_.data_dir.empty()) {
-            target_path = options_.data_dir / "models" / target_path;
-        }
+        const std::filesystem::path target_path = resolve_data_subpath_or_throw(
+            options_.data_dir, raw_path, "INVALID_MODEL_PATH"
+        );
         try {
             const json st = camera_.load_hand_glove_onnx_model(target_path, model_version, expected_sha, frame_stride);
             red_rabbit_.trigger_challenge("MODEL_OR_OPTICS_CHANGE", "", actor);
@@ -186,6 +221,16 @@ void StationHttpServer::register_model_routes() {
             throw DatabaseHttpError(422, "INVALID_OOD_CALIBRATION_PAYLOAD");
         }
 
+        const bool has_cal_path = body.contains("calibration_path") && body["calibration_path"].is_string();
+        std::filesystem::path target_cal_path;
+        if (has_cal_path) {
+            target_cal_path = resolve_data_subpath_or_throw(
+                options_.data_dir,
+                body["calibration_path"].get<std::string>(),
+                "INVALID_OOD_CALIBRATION_PATH"
+            );
+        }
+
         const json cur_status = camera_.label_ood_status_json();
         if (cur_status.value("model_kind", "heuristic") == "heuristic") {
             throw DatabaseHttpError(409, "NO_ACTIVE_NEURAL_MODEL");
@@ -193,17 +238,9 @@ void StationHttpServer::register_model_routes() {
 
         json next_status;
         std::filesystem::path saved_cal_path;
-        if (body.contains("calibration_path") && body["calibration_path"].is_string()) {
-            const std::string raw_path = body["calibration_path"].get<std::string>();
-            if (raw_path.empty()) {
-                throw DatabaseHttpError(422, "INVALID_OOD_CALIBRATION_PATH");
-            }
-            std::filesystem::path target_path = path_from_utf8(raw_path);
-            if (target_path.is_relative() && !options_.data_dir.empty()) {
-                target_path = options_.data_dir / "models" / target_path;
-            }
+        if (has_cal_path) {
             try {
-                next_status = camera_.load_ood_calibration_file(target_path);
+                next_status = camera_.load_ood_calibration_file(target_cal_path);
             } catch (const std::invalid_argument& ex) {
                 throw DatabaseHttpError(409, ex.what());
             } catch (const std::exception& ex) {

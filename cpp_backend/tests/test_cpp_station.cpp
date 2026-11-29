@@ -11,6 +11,7 @@
 
 #include "igbt/http_server.hpp"
 #include "igbt/evidence/ffmpeg_video_encoder.hpp"
+#include "igbt/vision/frame_denoiser.hpp"
 
 #include <sqlite3.h>
 
@@ -403,7 +404,7 @@ void test_vision_720p_25fps_and_pokayoke() {
     REQUIRE_EQ(sim_a.snapshot.value("outcome", ""), "PASS");
     auto sim_c = run_simulation_scenario("c_pass", StationHttpServer::detect_default_assets_dir());
     REQUIRE_EQ(sim_c.snapshot.value("outcome", ""), "PASS");
-    REQUIRE_EQ(sim_c.snapshot.value("c_timer_ms", 0), 1200);
+    REQUIRE_EQ(sim_c.snapshot.value("c_timer_ms", 0), 400);
     auto sim_bare = run_simulation_scenario("bare_hand_alarm", StationHttpServer::detect_default_assets_dir());
     REQUIRE_EQ(sim_bare.snapshot.value("outcome", ""), "ALARM");
 }
@@ -4245,6 +4246,785 @@ void test_evidence_policy_watermark_and_ffmpeg_video() {
     server.stop();
 }
 
+// ----------------------------------------------------------------------------
+// Test 15: DirectShow Camera Enumeration, DevicePath Resolution & Hot-Select API
+// ----------------------------------------------------------------------------
+void test_dshow_camera_autodetect_and_select_api() {
+    using igbt::vision::CameraDeviceInfo;
+    using igbt::vision::is_virtual_camera_device;
+    using igbt::vision::parse_dshow_device_path;
+    using igbt::vision::resolve_camera_target;
+
+    // 15A. DevicePath parsing (VID / PID / USB topological instance_id)
+    const std::string c920_path =
+        R"(\\?\usb#vid_046d&pid_082d&mi_00#7&2a3b4c5&0&0000#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global)";
+    const auto parsed = parse_dshow_device_path(c920_path);
+    REQUIRE(parsed.is_usb);
+    REQUIRE_EQ(parsed.vid, "046D");
+    REQUIRE_EQ(parsed.pid, "082D");
+    REQUIRE_EQ(parsed.instance_id, "7&2a3b4c5&0&0000");
+    REQUIRE(!is_virtual_camera_device("HD Pro Webcam C920", c920_path));
+    REQUIRE(is_virtual_camera_device("OBS Virtual Camera", R"(@device:sw:{860BB310-5D01-11D0-BD3B-00A0C911CE86}\OBS)"));
+
+    // 15B. Target resolution priority & virtual camera deprioritization
+    CameraDeviceInfo vcam{};
+    vcam.dshow_index = 0;
+    vcam.friendly_name = "OBS Virtual Camera";
+    vcam.device_path = R"(@device:sw:{860BB310}\OBS)";
+    vcam.is_usb = false;
+    vcam.is_virtual = true;
+
+    CameraDeviceInfo phys1{};
+    phys1.dshow_index = 1;
+    phys1.friendly_name = "HD Pro Webcam C920";
+    phys1.device_path = c920_path;
+    phys1.vid = "046D";
+    phys1.pid = "082D";
+    phys1.instance_id = "7&2a3b4c5&0&0000";
+    phys1.is_usb = true;
+    phys1.is_virtual = false;
+
+    CameraDeviceInfo phys2{};
+    phys2.dshow_index = 2;
+    phys2.friendly_name = "USB Industrial Cam 2";
+    phys2.device_path = R"(\\?\usb#vid_1bcf&pid_2b99&mi_00#8&99aabb0&0&0001#{65e8773d-8f56-11d0-a3b9-00a0c9223196}\global)";
+    phys2.vid = "1BCF";
+    phys2.pid = "2B99";
+    phys2.instance_id = "8&99aabb0&0&0001";
+    phys2.is_usb = true;
+    phys2.is_virtual = false;
+
+    const std::vector<CameraDeviceInfo> pool{vcam, phys1, phys2};
+
+    // Unpinned placeholder skips index 0 OBS Virtual Camera and picks first physical USB cam
+    const auto auto_pick = resolve_camera_target(pool, "CAM_STATION_01", 0);
+    REQUIRE(auto_pick.has_value());
+    REQUIRE_EQ(auto_pick->dshow_index, 1);
+    REQUIRE_EQ(auto_pick->friendly_name, "HD Pro Webcam C920");
+
+    // Exact DevicePath match wins even if index changed
+    const auto path_pick = resolve_camera_target(pool, phys2.device_path, 0);
+    REQUIRE(path_pick.has_value());
+    REQUIRE_EQ(path_pick->dshow_index, 2);
+
+    // Same USB port (VID+PID+InstanceID) recovers even if interface GUID casing changed
+    const auto uid_pick = resolve_camera_target(
+        pool,
+        R"(\\?\USB#VID_046D&PID_082D&MI_00#7&2A3B4C5&0&0000#{DIFFERENT-GUID})",
+        0
+    );
+    REQUIRE(uid_pick.has_value());
+    REQUIRE_EQ(uid_pick->dshow_index, 1);
+
+    // FriendlyName match works as fallback
+    const auto name_pick = resolve_camera_target(pool, "USB Industrial Cam 2", 0);
+    REQUIRE(name_pick.has_value());
+    REQUIRE_EQ(name_pick->dshow_index, 2);
+
+    // 15C. HTTP /api/camera/devices & POST /api/camera/select persistence + calibration preservation
+    ScopedTempDir tmp;
+    const auto web_dir = tmp.path() / "web_dist";
+    std::filesystem::create_directories(web_dir);
+    const std::string html = "<!doctype html><html><body>OK</body></html>";
+    REQUIRE(write_file_bytes_atomic(web_dir / "index.html", html.data(), html.size()));
+
+    StationDatabase db(tmp.path());
+    LiveCameraEngine camera(0);
+    TrainingManager training(tmp.path());
+
+    StationServerOptions opts;
+    opts.host = "127.0.0.1";
+    opts.port = 0;
+    opts.data_dir = tmp.path();
+    opts.web_dist_dir = web_dir;
+    opts.enable_live_camera = false;
+    opts.initial_work_mode = "strict";
+
+    StationHttpServer server(db, camera, training, opts);
+    server.auth().set_env_override("IGBT_ENGINEER_PIN", "123456");
+    const int port = server.start_background();
+    REQUIRE(port > 0);
+
+    httplib::Client cli("127.0.0.1", port);
+    auto dev_res = cli.Get("/api/camera/devices");
+    REQUIRE(dev_res != nullptr && dev_res->status == 200);
+    const json dev_j = json::parse(dev_res->body);
+    REQUIRE(dev_j.contains("devices") && dev_j["devices"].is_array());
+    REQUIRE(dev_j.contains("active") && dev_j["active"].is_object());
+
+    // Unauthenticated select rejected
+    auto unauth_sel = cli.Post(
+        "/api/camera/select",
+        json{{"device_path", c920_path}, {"width", 1280}, {"height", 720}}.dump(),
+        "application/json"
+    );
+    REQUIRE(unauth_sel != nullptr && unauth_sel->status == 401);
+
+    // Authenticate
+    auto auth_res = cli.Post("/api/auth/verify", R"({"passcode":"123456"})", "application/json");
+    REQUIRE(auth_res != nullptr && auth_res->status == 200);
+    const std::string tok = json::parse(auth_res->body).at("admin_token").get<std::string>();
+    httplib::Headers admin_hdrs{{"X-Admin-Token", tok}};
+
+    // Extra forbidden field rejected 422
+    auto bad_sel = cli.Post(
+        "/api/camera/select",
+        admin_hdrs,
+        json{{"device_path", c920_path}, {"extra", 1}}.dump(),
+        "application/json"
+    );
+    REQUIRE(bad_sel != nullptr && bad_sel->status == 422);
+
+    // Select hardware path on an uncalibrated station preserves ROI_UNCALIBRATED while persisting DevicePath
+    auto sel_res = cli.Post(
+        "/api/camera/select",
+        admin_hdrs,
+        json{{"device_path", c920_path}, {"width", 1920}, {"height", 1080}}.dump(),
+        "application/json"
+    );
+    REQUIRE(sel_res != nullptr && sel_res->status == 200);
+    const json sel_j = json::parse(sel_res->body);
+    REQUIRE_EQ(sel_j["config"].value("camera_device_id", ""), c920_path);
+    REQUIRE_EQ(sel_j["config"].value("camera_width", 0), 1920);
+    REQUIRE_EQ(sel_j["config"].value("camera_height", 0), 1080);
+    REQUIRE_EQ(sel_j["config"].value("roi_config_version", ""), "ROI_UNCALIBRATED");
+
+    auto cfg_res = cli.Get("/api/config");
+    REQUIRE(cfg_res != nullptr && cfg_res->status == 200);
+    const json cfg_j = json::parse(cfg_res->body);
+    REQUIRE_EQ(cfg_j.value("camera_device_id", ""), c920_path);
+    REQUIRE_EQ(cfg_j.value("camera_width", 0), 1920);
+
+    server.stop();
+}
+
+void test_universal_denoise_uvc_roi_flex_and_active_learning() {
+    // 16A. Universal YUV-I420 + Y-EMA FrameDenoiser (<5ms @ 720p, sharp edge preserved, OFF no-op)
+    {
+        vision::FrameDenoiser denoiser;
+        cv::Mat clean(720, 1280, CV_8UC3, cv::Scalar(40, 42, 44));
+        clean(cv::Rect(640, 0, 640, 720)) = cv::Scalar(205, 208, 210);
+
+        cv::Mat off_frame = clean.clone();
+        const double off_ms = denoiser.process_in_place(off_frame, vision::DenoiseMode::OFF);
+        REQUIRE(off_ms == 0.0);
+        REQUIRE(cv::norm(off_frame, clean, cv::NORM_INF) == 0.0);
+
+        double total_ms = 0.0;
+        cv::Mat last_noisy;
+        cv::Mat last_filtered;
+        cv::RNG rng(20261129);
+        for (int i = 0; i < 8; ++i) {
+            cv::Mat noise(720, 1280, CV_8SC3);
+            rng.fill(noise, cv::RNG::NORMAL, cv::Scalar::all(0), cv::Scalar::all(9));
+            cv::Mat noisy;
+            clean.convertTo(noisy, CV_16SC3);
+            cv::Mat noise16;
+            noise.convertTo(noise16, CV_16SC3);
+            noisy += noise16;
+            noisy.convertTo(last_noisy, CV_8UC3);
+
+            last_filtered = last_noisy.clone();
+            total_ms += denoiser.process_in_place(last_filtered, vision::DenoiseMode::BALANCED);
+        }
+        const double avg_ms = total_ms / 8.0;
+        std::cout << "  [16A] 720p BALANCED denoise avg = " << avg_ms << " ms/frame" << std::endl;
+        REQUIRE(avg_ms < 5.0);
+
+        cv::Scalar raw_mean, raw_std, flt_mean, flt_std;
+        cv::meanStdDev(last_noisy(cv::Rect(100, 100, 300, 300)), raw_mean, raw_std);
+        cv::meanStdDev(last_filtered(cv::Rect(100, 100, 300, 300)), flt_mean, flt_std);
+        REQUIRE(flt_std[0] < raw_std[0] * 0.72);
+
+        const double left_m = cv::mean(last_filtered(cv::Rect(580, 200, 40, 200)))[0];
+        const double right_m = cv::mean(last_filtered(cv::Rect(660, 200, 40, 200)))[0];
+        REQUIRE((right_m - left_m) >= 150.0);
+    }
+
+    // 16B. Universal UVC range percentage mapping & CameraOpticsConfig roundtrip
+    {
+        vision::UvcPropRange r255{true, 0, 255, 1, 128, 2, 128, 2};
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(r255, 0), 0L);
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(r255, 15), 38L);
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(r255, 100), 255L);
+
+        vision::UvcPropRange r7{true, 0, 7, 1, 3, 2, 3, 2};
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(r7, 15), 1L);
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(r7, 50), 4L);
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(r7, 100), 7L);
+
+        vision::UvcPropRange rneg{true, -10, 10, 2, 0, 2, 0, 2};
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(rneg, 0), -10L);
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(rneg, 50), 0L);
+        REQUIRE_EQ(vision::map_pct_to_uvc_range(rneg, 100), 10L);
+
+        CameraOpticsConfig opt;
+        opt.sharpness_pct = 20;
+        opt.powerline_hz = 60;
+        opt.denoise_mode = "low_light";
+        const json oj = camera_optics_to_json(opt);
+        REQUIRE_EQ(oj.value("sharpness_pct", -1), 20);
+        REQUIRE_EQ(oj.value("powerline_hz", -1), 60);
+        REQUIRE_EQ(oj.value("denoise_mode", ""), "low_light");
+        const CameraOpticsConfig parsed = camera_optics_from_json(oj);
+        REQUIRE_EQ(parsed.sharpness_pct, 20);
+        REQUIRE_EQ(parsed.powerline_hz, 60);
+        REQUIRE_EQ(parsed.denoise_mode, "low_light");
+    }
+
+    // 16C. roi_lock_enabled=false full-frame mode skips ROI_UNCALIBRATED; strict lock still rejects
+    {
+        const json def_cfg = StationDatabase::default_config();
+        REQUIRE(!def_cfg.value("roi_lock_enabled", true));
+        REQUIRE(def_cfg.contains("workzone_roi") && def_cfg["workzone_roi"].is_array());
+
+        ScopedTempDir tmp_db;
+        {
+            StationDatabase db(tmp_db.path());
+            json flex_payload{
+                {"camera_device_id", "USB_CAM_ANY"},
+                {"camera_width", 1280},
+                {"camera_height", 720},
+                {"camera_covers_both_ends", true},
+                {"roi_lock_enabled", false},
+                {"workzone_roi", {0.06, 0.08, 0.94, 0.92}},
+                {"rois", json::object()},
+                {"thresholds", def_cfg["thresholds"]}
+            };
+            const json saved_cfg = db.update_config(flex_payload, "eng");
+            REQUIRE(!saved_cfg.value("roi_lock_enabled", true));
+            REQUIRE(std::abs(saved_cfg["workzone_roi"][0].get<double>() - 0.06) < 1e-6);
+
+            bool threw_oob = false;
+            try {
+                flex_payload["workzone_roi"] = {0.7, 0.1, 0.3, 0.9};
+                (void)db.update_config(flex_payload, "eng");
+            } catch (const DatabaseHttpError& err) {
+                threw_oob = (err.status_code() == 422);
+            }
+            REQUIRE(threw_oob);
+        }
+
+        // Strict-mode vision without 5 ROIs: roi_lock_enabled=false has no ROI_UNCALIBRATED
+        {
+            json flex_cfg = def_cfg;
+            flex_cfg["roi_lock_enabled"] = false;
+            LiveCameraEngine cam(0, [flex_cfg]() { return flex_cfg; });
+            cam.update_config(flex_cfg);
+            cam.set_work_mode("strict");
+            cv::Mat frame(720, 1280, CV_8UC3, cv::Scalar(110, 110, 110));
+            REQUIRE(cam.process_injected_frame(frame, monotonic_seconds()));
+            const json st = cam.get_state_json();
+            const json reasons = st.value("view_valid_reasons", json::array());
+            for (const auto& r : reasons) {
+                REQUIRE(r.get<std::string>() != "ROI_UNCALIBRATED");
+                REQUIRE(r.get<std::string>() != "CALIBRATION_RESOLUTION_MISMATCH");
+            }
+        }
+        {
+            json strict_cfg = def_cfg;
+            strict_cfg["roi_lock_enabled"] = true;
+            LiveCameraEngine cam_locked(0, [strict_cfg]() { return strict_cfg; });
+            cam_locked.update_config(strict_cfg);
+            cam_locked.set_work_mode("strict");
+            cv::Mat frame(720, 1280, CV_8UC3, cv::Scalar(110, 110, 110));
+            REQUIRE(cam_locked.process_injected_frame(frame, monotonic_seconds()));
+            const json st = cam_locked.get_state_json();
+            const json reasons = st.value("view_valid_reasons", json::array());
+            bool found_uncal = false;
+            for (const auto& r : reasons) {
+                if (r.get<std::string>() == "ROI_UNCALIBRATED") found_uncal = true;
+            }
+            REQUIRE(found_uncal);
+        }
+    }
+
+    // 16D. Active Learning Inbox HTTP lifecycle + Relabel + Holdout Error Gallery metrics
+    {
+        ScopedTempDir tmp;
+        const auto web_dir = tmp.path() / "web_dist";
+        std::filesystem::create_directories(web_dir);
+        const std::string html = "<!doctype html><html><body>OK</body></html>";
+        REQUIRE(write_file_bytes_atomic(web_dir / "index.html", html.data(), html.size()));
+
+        StationDatabase db(tmp.path());
+        TrainingManager tm(tmp.path());
+        LiveCameraEngine cam(0, [&db]() { return db.get_config(); });
+        StationServerOptions opts;
+        opts.host = "127.0.0.1";
+        opts.port = 0;
+        opts.data_dir = tmp.path();
+        opts.web_dist_dir = web_dir;
+        opts.enable_live_camera = false;
+        opts.debug_bypass_red_rabbit = true;
+
+        StationHttpServer server(db, cam, tm, opts);
+        server.auth().set_env_override("IGBT_ENGINEER_PIN", "123456");
+        const int port = server.start_background();
+        REQUIRE(port > 0);
+        httplib::Client cli("127.0.0.1", port);
+        auto auth_res = cli.Post("/api/auth/verify", R"({"passcode":"123456"})", "application/json");
+        REQUIRE(auth_res != nullptr && auth_res->status == 200);
+        const std::string tok = json::parse(auth_res->body).at("admin_token").get<std::string>();
+        httplib::Headers admin_hdrs{{"X-Admin-Token", tok}};
+
+        cv::Mat crop(144, 224, CV_8UC3, cv::Scalar(40, 180, 210));
+        cv::line(crop, cv::Point(20, 20), cv::Point(200, 120), cv::Scalar(15, 15, 15), 4);
+        const json item1 = tm.enqueue_inbox_item(crop, "complete", 0.58, "LOW_CONFIDENCE_GRAY_ZONE", "yellow");
+        const std::string id1 = item1.at("item_id").get<std::string>();
+        const json item2 = tm.enqueue_inbox_item(crop, "covered", 0.42, "OOD_REJECTED", "yellow");
+        const std::string id2 = item2.at("item_id").get<std::string>();
+
+        auto list_res = cli.Get("/api/dataset/inbox");
+        REQUIRE(list_res != nullptr && list_res->status == 200);
+        REQUIRE_EQ(json::parse(list_res->body).value("total", 0), 2);
+
+        auto img_res = cli.Get(("/api/dataset/inbox/" + id1 + "/image").c_str());
+        REQUIRE(img_res != nullptr && img_res->status == 200);
+
+        auto app_res = cli.Post(
+            ("/api/dataset/inbox/" + id1 + "/approve").c_str(),
+            admin_hdrs,
+            R"({"label":"crossed_out","physical_tube_id":"TUBE_AL_01"})",
+            "application/json"
+        );
+        REQUIRE(app_res != nullptr && app_res->status == 200);
+        const json app_j = json::parse(app_res->body);
+        REQUIRE(app_j.value("approved", false));
+        REQUIRE_EQ(app_j.value("remaining", -1), 1);
+        const std::string sample_id = app_j["sample"].at("sample_id").get<std::string>();
+
+        auto gone_img = cli.Get(("/api/dataset/inbox/" + id1 + "/image").c_str());
+        REQUIRE(gone_img != nullptr && gone_img->status == 404);
+
+        auto rel_res = cli.Post(
+            ("/api/dataset/sample/" + sample_id + "/relabel").c_str(),
+            admin_hdrs,
+            R"({"label":"covered"})",
+            "application/json"
+        );
+        REQUIRE(rel_res != nullptr && rel_res->status == 200);
+        REQUIRE_EQ(json::parse(rel_res->body).value("label", ""), "covered");
+
+        auto del_res = cli.Delete(("/api/dataset/inbox/" + id2).c_str(), admin_hdrs);
+        REQUIRE(del_res != nullptr && del_res->status == 200);
+        REQUIRE_EQ(json::parse(del_res->body).value("remaining", -1), 0);
+
+        auto opt_res = cli.Post(
+            "/api/camera/optics",
+            admin_hdrs,
+            R"({"sharpness_pct":18,"powerline_hz":60,"denoise_mode":"low_light"})",
+            "application/json"
+        );
+        REQUIRE(opt_res != nullptr && opt_res->status == 200);
+        const json opt_j = json::parse(opt_res->body);
+        REQUIRE_EQ(opt_j.value("sharpness_pct", -1), 18);
+        REQUIRE_EQ(opt_j.value("powerline_hz", -1), 60);
+        REQUIRE_EQ(opt_j.value("denoise_mode", ""), "low_light");
+        REQUIRE_EQ(opt_j.value("calibrated", true), false);
+
+        // Verify trained metrics contain holdout_predictions for Error Gallery
+        (void)tm.bootstrap_standard_dataset();
+        (void)tm.start_training(4, 128, 8, 0.0025, false, true);
+        tm.wait_for_completion();
+        const json tr_status = tm.status();
+        REQUIRE_EQ(tr_status.value("state", ""), "COMPLETED");
+        const json& lr = tr_status.at("latest_run");
+        REQUIRE(lr.contains("holdout_predictions") && lr["holdout_predictions"].is_array());
+        REQUIRE(!lr["holdout_predictions"].empty());
+        const json& hp0 = lr["holdout_predictions"][0];
+        REQUIRE(hp0.contains("sample_id") && hp0.contains("true_label") &&
+                hp0.contains("pred_label") && hp0.contains("confidence") &&
+                hp0.contains("margin") && hp0.contains("is_error") && hp0.contains("image_url"));
+
+        // 16E. Configurable C-class confirmation timer (400ms default, 0ms instant, PUT /api/config -> 800ms)
+        {
+            FSMConfig def_cfg{};
+            def_cfg.validate();
+            REQUIRE_EQ(def_cfg.c_absent_duration_ms, 400);
+
+            FSMConfig zero_cfg{};
+            zero_cfg.initial_complete_ms = 0;
+            zero_cfg.stable_state_ms = 0;
+            zero_cfg.min_stable_frames = 1;
+            zero_cfg.hand_leave_stable_ms = 0;
+            zero_cfg.c_absent_duration_ms = 0;
+            zero_cfg.validate();
+
+            double zt = 10.0;
+            InspectionFSM zfsm(zero_cfg, [&zt]() { return zt; });
+            FSMEvent nc{};
+            nc.kind = "new_cycle";
+            nc.cycle_id = "CYC_ZERO_C";
+            nc.capture_monotonic_s = zt;
+            zfsm.process(nc, zt);
+
+            int zframe = 0;
+            auto zobs = [&](const std::string& lbl, bool contact) {
+                FSMEvent ev{};
+                ev.kind = "observation";
+                ev.cycle_id = "CYC_ZERO_C";
+                ev.capture_monotonic_s = zt;
+                ev.frame_id = ++zframe;
+                ev.label_class = lbl;
+                ev.view_valid = true;
+                ev.quality_ok = true;
+                ev.camera_healthy = true;
+                ev.camera_settings_locked = true;
+                ev.config_match = true;
+                ev.tube_present = true;
+                ev.label_window_present = true;
+                ev.label_roi_clear = !contact;
+                ev.hand_occluded = contact;
+                ev.hand_contact_candidate = contact;
+                ev.hand_in_contact_roi = contact;
+                return ev;
+            };
+            zt += 0.05;
+            zfsm.process(zobs("complete", false), zt);
+            FSMEvent si{};
+            si.kind = "start_inspection";
+            si.capture_monotonic_s = zt;
+            zfsm.process(si, zt);
+            zt += 0.05;
+            zfsm.process(zobs("complete", true), zt);
+            zt += 0.05;
+            REQUIRE(zfsm.process(zobs("absent", false), zt) == FSMState::PASS);
+            REQUIRE_EQ(zfsm.result_reason().value_or(""), "C_REMOVED");
+
+            const json raw_cfg = db.get_config();
+            json cfg_put = {
+                {"camera_device_id", raw_cfg.at("camera_device_id")},
+                {"camera_width", raw_cfg.at("camera_width")},
+                {"camera_height", raw_cfg.at("camera_height")},
+                {"camera_covers_both_ends", raw_cfg.value("camera_covers_both_ends", true)},
+                {"roi_lock_enabled", raw_cfg.value("roi_lock_enabled", false)},
+                {"workzone_roi", raw_cfg.value("workzone_roi", json::array({0.04, 0.04, 0.96, 0.96}))},
+                {"rois", raw_cfg.at("rois")},
+                {"thresholds", raw_cfg.at("thresholds")},
+            };
+            cfg_put["thresholds"]["c_absent_duration_ms"] = 800;
+            auto put_res = cli.Put("/api/config", admin_hdrs, cfg_put.dump(), "application/json");
+            REQUIRE(put_res != nullptr && put_res->status == 200);
+            REQUIRE_EQ(cam.get_state_json().value("c_absent_duration_ms", 0), 800);
+            const json after_cycle = cam.trigger_new_cycle();
+            REQUIRE_EQ(after_cycle.value("c_absent_duration_ms", 0), 800);
+            REQUIRE_EQ(cam.get_state_json().value("c_absent_duration_ms", 0), 800);
+        }
+
+        server.stop();
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 17: BUG-09, BUG-15, BUG-16, BUG-21, BUG-22 Regression Suite
+// ----------------------------------------------------------------------------
+void test_bugfix_regressions() {
+    static_assert(StationHttpServer::kMaxConcurrentMjpegStreams == 10);
+
+    ScopedTempDir tmp;
+    ScopedTempDir outside_tmp;
+    const auto data_dir = tmp.path() / "data";
+    const auto web_dir = tmp.path() / "web_dist";
+    std::filesystem::create_directories(data_dir / "models");
+    std::filesystem::create_directories(web_dir);
+    const std::string html = "<!doctype html><html><body>OK</body></html>";
+    REQUIRE(write_file_bytes_atomic(web_dir / "index.html", html.data(), html.size()));
+
+    const auto outside_onnx = outside_tmp.path() / "outside.onnx";
+    const auto outside_cal = outside_tmp.path() / "outside_cal.json";
+    REQUIRE(write_file_bytes_atomic(outside_onnx, "NOT_ALLOWED", 11));
+    REQUIRE(write_file_bytes_atomic(outside_cal, R"({"model_sha256":"abc"})", 22));
+
+    StationDatabase db(data_dir);
+    TrainingManager tm(data_dir);
+    LiveCameraEngine cam(0, [&db]() { return db.get_config(); });
+    StationServerOptions opts;
+    opts.host = "127.0.0.1";
+    opts.port = 0;
+    opts.data_dir = data_dir;
+    opts.web_dist_dir = web_dir;
+    opts.assets_dir = StationHttpServer::detect_default_assets_dir();
+    opts.enable_live_camera = false;
+    opts.debug_bypass_red_rabbit = true;
+
+    StationHttpServer server(db, cam, tm, opts);
+    server.auth().set_env_override("IGBT_ENGINEER_PIN", "246810");
+    const int port = server.start_background();
+    REQUIRE(port > 0);
+    httplib::Client cli("127.0.0.1", port);
+
+    auto auth_res = cli.Post("/api/auth/verify", R"({"passcode":"246810"})", "application/json");
+    REQUIRE(auth_res != nullptr && auth_res->status == 200);
+    const std::string tok = json::parse(auth_res->body).at("admin_token").get<std::string>();
+    httplib::Headers admin_hdrs{{"X-Admin-Token", tok}};
+
+    // 17A. BUG-21: Strict path containment on hand_glove/load and ood/calibration
+    for (const std::string& bad_path : {
+             std::string("../outside.onnx"),
+             std::string("sub/../../outside.onnx"),
+             std::string("/etc/passwd"),
+             path_to_utf8(outside_onnx),
+         }) {
+        json req{{"onnx_path", bad_path}};
+        auto res = cli.Post("/api/models/hand_glove/load", admin_hdrs, req.dump(), "application/json");
+        REQUIRE(res != nullptr && res->status == 422);
+        REQUIRE_EQ(json::parse(res->body).value("detail", ""), "INVALID_MODEL_PATH");
+    }
+
+    for (const std::string& bad_cal_path : {
+             std::string("../outside_cal.json"),
+             std::string("runs/../../outside_cal.json"),
+             std::string("/etc/passwd"),
+             path_to_utf8(outside_cal),
+         }) {
+        json req{{"calibration_path", bad_cal_path}};
+        auto res = cli.Post("/api/models/ood/calibration", admin_hdrs, req.dump(), "application/json");
+        REQUIRE(res != nullptr && res->status == 422);
+        REQUIRE_EQ(json::parse(res->body).value("detail", ""), "INVALID_OOD_CALIBRATION_PATH");
+    }
+
+    // Also verify traversal remains rejected with 422 even when a neural model is active
+    {
+        const auto dual_onnx = build_synthetic_label_onnx(224, 64, true);
+        std::string raw_onnx(reinterpret_cast<const char*>(dual_onnx.data()), dual_onnx.size());
+        httplib::Headers imp_hdrs = admin_hdrs;
+        imp_hdrs.emplace("X-Model-Version", "bug21_ood_model");
+        imp_hdrs.emplace("X-Input-Size", "224");
+        imp_hdrs.emplace("X-Input-Height", "64");
+        auto imp_res = cli.Post("/api/models/import_onnx", imp_hdrs, raw_onnx, "application/octet-stream");
+        REQUIRE(imp_res != nullptr && imp_res->status == 200);
+
+        json bad_req{{"calibration_path", path_to_utf8(outside_cal)}};
+        auto bad_res = cli.Post("/api/models/ood/calibration", admin_hdrs, bad_req.dump(), "application/json");
+        REQUIRE(bad_res != nullptr && bad_res->status == 422);
+        REQUIRE_EQ(json::parse(bad_res->body).value("detail", ""), "INVALID_OOD_CALIBRATION_PATH");
+    }
+
+    // 17B. BUG-16: Non-3A optics adjustments must not flip calibrated to true
+    {
+        auto opt1 = cli.Post(
+            "/api/camera/optics",
+            admin_hdrs,
+            R"({"denoise_mode":"low_light","sharpness_pct":22})",
+            "application/json"
+        );
+        REQUIRE(opt1 != nullptr && opt1->status == 200);
+        REQUIRE_EQ(json::parse(opt1->body).value("calibrated", true), false);
+
+        auto opt_get = cli.Get("/api/camera/optics");
+        REQUIRE(opt_get != nullptr && opt_get->status == 200);
+        REQUIRE_EQ(json::parse(opt_get->body).value("calibrated", true), false);
+
+        auto opt2 = cli.Post(
+            "/api/camera/optics",
+            admin_hdrs,
+            R"({"lock_3a":true,"exposure":-9})",
+            "application/json"
+        );
+        REQUIRE(opt2 != nullptr && opt2->status == 200);
+        REQUIRE_EQ(json::parse(opt2->body).value("calibrated", false), true);
+
+        auto opt3 = cli.Post(
+            "/api/camera/optics",
+            admin_hdrs,
+            R"({"sharpness_pct":15,"powerline_hz":60})",
+            "application/json"
+        );
+        REQUIRE(opt3 != nullptr && opt3->status == 200);
+        REQUIRE_EQ(json::parse(opt3->body).value("calibrated", false), true);
+    }
+
+    // 17C. BUG-15: Offline POST /api/runtime/simulate/reset clears latched & persisted ALARM
+    {
+        auto sim_alm = cli.Post("/api/runtime/simulate/alarm", admin_hdrs, "", "application/json");
+        REQUIRE(sim_alm != nullptr && sim_alm->status == 200);
+        REQUIRE_EQ(json::parse(sim_alm->body).value("outcome", ""), "ALARM");
+
+        auto st_before = cli.Get("/api/state");
+        REQUIRE(st_before != nullptr && st_before->status == 200);
+        REQUIRE_EQ(json::parse(st_before->body).value("outcome", ""), "ALARM");
+
+        auto rst_sim = cli.Post("/api/runtime/simulate/reset", admin_hdrs, "", "application/json");
+        REQUIRE(rst_sim != nullptr && rst_sim->status == 200);
+        const json rst_sim_j = json::parse(rst_sim->body);
+        REQUIRE(rst_sim_j.value("outcome", "") != "ALARM");
+        REQUIRE_EQ(rst_sim_j.value("alarm_latched", true), false);
+
+        auto st_after = cli.Get("/api/state");
+        REQUIRE(st_after != nullptr && st_after->status == 200);
+        REQUIRE(json::parse(st_after->body).value("outcome", "") != "ALARM");
+        REQUIRE_EQ(json::parse(st_after->body).value("alarm_latched", true), false);
+
+        // Also verify live-latched bare-hand alarm on offline LiveCameraEngine clears cleanly
+        cv::Mat empty_bg(kDefaultCameraHeight, kDefaultCameraWidth, CV_8UC3, cv::Scalar(48, 52, 56));
+        for (int y = 0; y < empty_bg.rows; y += 8) {
+            cv::line(empty_bg, cv::Point(0, y), cv::Point(empty_bg.cols, y), cv::Scalar(58, 62, 66), 1);
+        }
+        cv::Mat clean_tube = empty_bg.clone();
+        const cv::Rect bare_tube_r(
+            static_cast<int>(0.15 * kDefaultCameraWidth),
+            static_cast<int>(0.44 * kDefaultCameraHeight),
+            static_cast<int>(0.70 * kDefaultCameraWidth),
+            static_cast<int>(0.12 * kDefaultCameraHeight)
+        );
+        cv::rectangle(clean_tube, bare_tube_r, cv::Scalar(35, 195, 235), cv::FILLED);
+        cv::rectangle(clean_tube, bare_tube_r, cv::Scalar(20, 120, 165), 4);
+        const cv::Rect bare_lbl_r(
+            static_cast<int>(0.43 * kDefaultCameraWidth),
+            static_cast<int>(0.44 * kDefaultCameraHeight),
+            static_cast<int>(0.14 * kDefaultCameraWidth),
+            static_cast<int>(0.12 * kDefaultCameraHeight)
+        );
+        cv::rectangle(clean_tube, bare_lbl_r, cv::Scalar(242, 244, 246), cv::FILLED);
+        cv::rectangle(clean_tube, bare_lbl_r, cv::Scalar(40, 42, 45), 4);
+        cv::rectangle(
+            clean_tube,
+            cv::Rect(bare_lbl_r.x + 28, bare_lbl_r.y + 18, bare_lbl_r.width - 56, bare_lbl_r.height - 36),
+            cv::Scalar(50, 52, 55),
+            3
+        );
+        cv::Mat bare_scene = clean_tube.clone();
+        cv::rectangle(
+            bare_scene,
+            cv::Rect(
+                static_cast<int>(0.22 * kDefaultCameraWidth),
+                static_cast<int>(0.38 * kDefaultCameraHeight),
+                static_cast<int>(0.12 * kDefaultCameraWidth),
+                static_cast<int>(0.36 * kDefaultCameraHeight)
+            ),
+            cv::Scalar(115, 150, 215),
+            cv::FILLED
+        );
+        double ts = monotonic_seconds();
+        for (int i = 0; i < 4; ++i) {
+            ts += 0.04;
+            REQUIRE(cam.process_injected_frame(empty_bg, ts));
+        }
+        for (int i = 0; i < 3; ++i) {
+            ts += 0.04;
+            REQUIRE(cam.process_injected_frame(clean_tube, ts));
+        }
+        for (int i = 0; i < 3; ++i) {
+            ts += 0.04;
+            REQUIRE(cam.process_injected_frame(bare_scene, ts));
+        }
+        REQUIRE_EQ(cam.get_state_json().value("alarm_latched", false), true);
+
+        auto st_live_alm = cli.Get("/api/state");
+        REQUIRE(st_live_alm != nullptr && st_live_alm->status == 200);
+        REQUIRE_EQ(json::parse(st_live_alm->body).value("outcome", ""), "ALARM");
+
+        auto rst_live = cli.Post("/api/runtime/simulate/reset", admin_hdrs, "", "application/json");
+        REQUIRE(rst_live != nullptr && rst_live->status == 200);
+        REQUIRE(json::parse(rst_live->body).value("outcome", "") != "ALARM");
+        REQUIRE_EQ(cam.get_state_json().value("alarm_latched", true), false);
+
+        auto st_live_after = cli.Get("/api/state");
+        REQUIRE(st_live_after != nullptr && st_live_after->status == 200);
+        REQUIRE(json::parse(st_live_after->body).value("outcome", "") != "ALARM");
+        REQUIRE_EQ(json::parse(st_live_after->body).value("alarm_latched", true), false);
+    }
+
+    // 17D. BUG-22: MJPEG slots are cleanly released across >10 sequential streams
+    {
+        cam.stop();
+        for (int i = 0; i < 12; ++i) {
+            std::string chunk_buf;
+            auto stream_res = cli.Get("/api/camera/stream", [&](const char* data, std::size_t len) {
+                chunk_buf.append(data, len);
+                return false;
+            });
+            REQUIRE(stream_res == nullptr || stream_res->status == 200);
+            REQUIRE(chunk_buf.find("--frame") != std::string::npos);
+        }
+    }
+
+    // 17E. BUG-09: Incremental training preflight rejects insufficient unseen tube groups synchronously with 422
+    {
+        REQUIRE_EQ(cli.Post("/api/dataset/clear", admin_hdrs, "", "application/json")->status, 200);
+        auto boot_res = cli.Post("/api/dataset/bootstrap", admin_hdrs, "", "application/json");
+        REQUIRE(boot_res != nullptr && boot_res->status == 200);
+
+        auto init_train = cli.Post(
+            "/api/training/start",
+            admin_hdrs,
+            R"({"epochs":4,"input_size":128,"batch_size":8,"learning_rate":0.0025,"resume_from_latest":false,"use_augmentation":true})",
+            "application/json"
+        );
+        REQUIRE(init_train != nullptr && init_train->status == 200);
+        tm.wait_for_completion();
+        REQUIRE_EQ(tm.status().value("state", ""), "COMPLETED");
+
+        // Remove one held-out group so total groups >= 3 while unseen holdout groups == 1 (< 2)
+        {
+            const json latest_run = tm.status().at("latest_run");
+            const auto& test_groups = latest_run.at("test_groups");
+            REQUIRE(!test_groups.empty());
+            const std::string drop_group = test_groups.at(0).get<std::string>();
+
+            auto smp_res = cli.Get("/api/dataset/samples?limit=500");
+            REQUIRE(smp_res != nullptr && smp_res->status == 200);
+            const json smp_parsed = json::parse(smp_res->body);
+            const json& smp_list = smp_parsed.is_array() ? smp_parsed : smp_parsed.at("samples");
+            json drop_ids = json::array();
+            for (const auto& row : smp_list) {
+                if (row.value("physical_tube_id", "") == drop_group) {
+                    drop_ids.push_back(row.at("sample_id"));
+                }
+            }
+            REQUIRE(!drop_ids.empty());
+            auto del_res = cli.Post(
+                "/api/dataset/batch_delete",
+                admin_hdrs,
+                json{{"sample_ids", drop_ids}}.dump(),
+                "application/json"
+            );
+            REQUIRE(del_res != nullptr && del_res->status == 200);
+        }
+
+        auto bad_resume = cli.Post(
+            "/api/training/start",
+            admin_hdrs,
+            R"({"epochs":4,"input_size":128,"batch_size":8,"learning_rate":0.0025,"resume_from_latest":true,"use_augmentation":true})",
+            "application/json"
+        );
+        REQUIRE(bad_resume != nullptr && bad_resume->status == 422);
+        const std::string detail = json::parse(bad_resume->body).value("detail", "");
+        REQUIRE(detail.find("无法在不泄漏验证/测试留出集的前提下继续增量微调") != std::string::npos);
+        REQUIRE(detail.find("请关闭增量微调从零训练") != std::string::npos);
+        REQUIRE_EQ(tm.status().value("state", ""), "COMPLETED");
+
+        // Adding 2 unseen physical tube groups covering all 4 classes allows resume_from_latest=true to proceed
+        const std::vector<std::string> classes = {"complete", "crossed_out", "covered", "absent"};
+        const std::vector<std::string> new_tubes = {"TUBE_INC_01", "TUBE_INC_02"};
+        int draw_seed = 0;
+        for (const auto& tube_id : new_tubes) {
+            for (std::size_t ci = 0; ci < classes.size(); ++ci) {
+                ++draw_seed;
+                cv::Mat crop(144, 224, CV_8UC3, cv::Scalar(40 + static_cast<int>(ci) * 45, 110 + draw_seed * 9, 180 - static_cast<int>(ci) * 30));
+                cv::line(crop, cv::Point(10 + draw_seed * 5, 15), cv::Point(200, 125 - draw_seed * 4), cv::Scalar(20, 220, 230), 3);
+                (void)tm.capture_sample(crop, classes[ci], "yellow", tube_id, "BATCH_INC");
+            }
+        }
+
+        auto ok_resume = cli.Post(
+            "/api/training/start",
+            admin_hdrs,
+            R"({"epochs":4,"input_size":128,"batch_size":8,"learning_rate":0.0025,"resume_from_latest":true,"use_augmentation":true})",
+            "application/json"
+        );
+        REQUIRE(ok_resume != nullptr && ok_resume->status == 200);
+        tm.wait_for_completion();
+        const json fin_st = tm.status();
+        REQUIRE_EQ(fin_st.value("state", ""), "COMPLETED");
+        REQUIRE(fin_st.at("latest_run").contains("resumed_from") &&
+                fin_st.at("latest_run")["resumed_from"].is_string());
+    }
+
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -4269,6 +5049,9 @@ int main() {
         {"12. v4.5 ONNX Label Classifier, Energy/Mahalanobis Dual-Gate OOD & Model Registry", test_v45_onnx_label_ood_dual_gate_and_registry},
         {"13. v4.6 MES Transactional Outbox, Lot Anti-Mix & Graded Offline Degradation", test_v46_mes_outbox_antimix_and_degradation},
         {"14. v4.9 Station Identity, Traceability Watermark, FFmpeg 30fps Pure-Video (-an) & Range 206", test_evidence_policy_watermark_and_ffmpeg_video},
+        {"15. v5.0 DirectShow Camera Enumeration, DevicePath Resolution & Hot-Select API", test_dshow_camera_autodetect_and_select_api},
+        {"16. v5.1 Universal Denoise, UVC ProcAmp Mapping, Flexible ROI & Active Learning", test_universal_denoise_uvc_roi_flex_and_active_learning},
+        {"17. Regression: BUG-09, BUG-15, BUG-16, BUG-21, BUG-22", test_bugfix_regressions},
     };
 
     int passed = 0;

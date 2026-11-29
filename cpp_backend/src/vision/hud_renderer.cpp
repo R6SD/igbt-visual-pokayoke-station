@@ -342,8 +342,8 @@ std::tuple<std::vector<uint8_t>, std::vector<uint8_t>, cv::Mat> LiveCameraEngine
 
     std::vector<uint8_t> hud_bytes;
     std::vector<uint8_t> crop_bytes;
-    cv::imencode(".jpg", hud_stream, hud_bytes, {cv::IMWRITE_JPEG_QUALITY, 82});
-    cv::imencode(".jpg", crop_resized, crop_bytes, {cv::IMWRITE_JPEG_QUALITY, 88});
+    cv::imencode(".jpg", hud_stream, hud_bytes, {cv::IMWRITE_JPEG_QUALITY, 90});
+    cv::imencode(".jpg", crop_resized, crop_bytes, {cv::IMWRITE_JPEG_QUALITY, 92});
     return {std::move(hud_bytes), std::move(crop_bytes), std::move(label_crop)};
 }
 

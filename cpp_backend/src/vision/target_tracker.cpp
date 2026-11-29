@@ -89,12 +89,22 @@ std::pair<std::optional<Box>, double> LiveCameraEngine::detect_tube_body(
     int sw,
     int sh,
     bool already_locked,
-    bool extra_glove_present
+    bool extra_glove_present,
+    const Box& workzone_roi
 ) const {
+    const Box wz = valid_box(workzone_roi) ? workzone_roi : Box{0.04, 0.04, 0.96, 0.96};
+    const int wx1 = std::clamp(static_cast<int>(std::floor(wz[0] * sw)), 0, sw - 1);
+    const int wy1 = std::clamp(static_cast<int>(std::floor(wz[1] * sh)), 0, sh - 1);
+    const int wx2 = std::clamp(static_cast<int>(std::ceil(wz[2] * sw)), wx1 + 1, sw);
+    const int wy2 = std::clamp(static_cast<int>(std::ceil(wz[3] * sh)), wy1 + 1, sh);
+    cv::Mat workzone_mask = cv::Mat::zeros(sh, sw, CV_8U);
+    workzone_mask(cv::Rect(wx1, wy1, wx2 - wx1, wy2 - wy1)).setTo(255);
+
     cv::Mat yellow_tube, blue_tube, color_tube, fg_tube, tube_mask, not_person;
     cv::inRange(hsv, cv::Scalar(15, 45, 65), cv::Scalar(42, 255, 255), yellow_tube);
     cv::inRange(hsv, cv::Scalar(92, 45, 55), cv::Scalar(138, 255, 255), blue_tube);
     cv::compare(person_exclusion, 0, not_person, cv::CMP_EQ);
+    cv::bitwise_and(not_person, workzone_mask, not_person);
 
     cv::bitwise_or(yellow_tube, blue_tube, color_tube);
     cv::bitwise_and(color_tube, not_person, color_tube);
@@ -117,6 +127,7 @@ std::pair<std::optional<Box>, double> LiveCameraEngine::detect_tube_body(
         cv::MORPH_OPEN,
         cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 3))
     );
+    cv::bitwise_and(tube_mask, workzone_mask, tube_mask);
 
     std::vector<std::vector<cv::Point>> contours;
     cv::findContours(tube_mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
@@ -149,7 +160,7 @@ std::pair<std::optional<Box>, double> LiveCameraEngine::detect_tube_body(
 
         const double cx = (r.x + r.width * 0.5) / sw;
         const double cy = (r.y + r.height * 0.5) / sh;
-        if (cy < 0.10 || cy > 0.88) continue;
+        if (cx < wz[0] || cx > wz[2] || cy < std::max(0.10, wz[1]) || cy > std::min(0.88, wz[3])) continue;
         if (person_exclusion.at<uint8_t>(
                 std::clamp(static_cast<int>(cy * sh), 0, sh - 1),
                 std::clamp(static_cast<int>(cx * sw), 0, sw - 1)) > 0) {
@@ -229,10 +240,20 @@ Box LiveCameraEngine::project_label_window(const Box& tube_box) const {
 LiveCameraEngine::TrackResult LiveCameraEngine::track_dynamic_targets(
     const cv::Mat& frame,
     const std::string& work_mode,
-    const std::optional<double>& calibrated_tube_height_norm
+    const std::optional<double>& calibrated_tube_height_norm,
+    const Box& workzone_roi
 ) {
     constexpr int sw = 384;
     constexpr int sh = 216;
+    const Box wz = valid_box(workzone_roi) ? workzone_roi : Box{0.04, 0.04, 0.96, 0.96};
+    const int wx1 = std::clamp(static_cast<int>(std::floor(wz[0] * sw)), 0, sw - 1);
+    const int wy1 = std::clamp(static_cast<int>(std::floor(wz[1] * sh)), 0, sh - 1);
+    const int wx2 = std::clamp(static_cast<int>(std::ceil(wz[2] * sw)), wx1 + 1, sw);
+    const int wy2 = std::clamp(static_cast<int>(std::ceil(wz[3] * sh)), wy1 + 1, sh);
+    cv::Mat workzone_mask = cv::Mat::zeros(sh, sw, CV_8U);
+    workzone_mask(cv::Rect(wx1, wy1, wx2 - wx1, wy2 - wy1)).setTo(255);
+    cv::Mat outside_wz;
+    cv::bitwise_not(workzone_mask, outside_wz);
     cv::Mat small, gray_u8, gray, blur;
     cv::resize(frame, small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
     cv::cvtColor(small, gray_u8, cv::COLOR_BGR2GRAY);
@@ -314,6 +335,7 @@ LiveCameraEngine::TrackResult LiveCameraEngine::track_dynamic_targets(
                                   static_cast<int>(sw * 0.40), static_cast<int>(sh * 0.50)))
             .setTo(255);
     }
+    cv::bitwise_or(person_exclusion, outside_wz, person_exclusion);
 
     // Specular glare isolation (pure white clipped highlights V>=250, S<=15)
     cv::Mat specular_mask = cv::Mat::zeros(sh, sw, CV_8U);
@@ -364,6 +386,7 @@ LiveCameraEngine::TrackResult LiveCameraEngine::track_dynamic_targets(
         cv::MORPH_CLOSE,
         cv::getStructuringElement(cv::MORPH_RECT, cv::Size(11, 7))
     );
+    cv::bitwise_and(label_candidates_mask, workzone_mask, label_candidates_mask);
 
     std::vector<std::vector<cv::Point>> feature_contours;
     cv::findContours(label_candidates_mask, feature_contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_SIMPLE);
@@ -381,7 +404,10 @@ LiveCameraEngine::TrackResult LiveCameraEngine::track_dynamic_targets(
 
         const double cx = (r.x + r.width * 0.5) / sw;
         const double cy = (r.y + r.height * 0.5) / sh;
-        if (cx < 0.08 || cx > 0.92 || cy < 0.08 || cy > 0.84) continue;
+        if (cx < std::max(0.08, wz[0]) || cx > std::min(0.92, wz[2]) ||
+            cy < std::max(0.08, wz[1]) || cy > std::min(0.84, wz[3])) {
+            continue;
+        }
         if (person_exclusion.at<uint8_t>(
                 std::clamp(static_cast<int>(cy * sh), 0, sh - 1),
                 std::clamp(static_cast<int>(cx * sw), 0, sw - 1)) > 0) {
@@ -413,7 +439,7 @@ LiveCameraEngine::TrackResult LiveCameraEngine::track_dynamic_targets(
     }
 
     const auto [tube_body_box, tube_body_score] = detect_tube_body(
-        hsv, edges, edges_dilated, fg_diff, person_exclusion, sw, sh, target_locked_, extra_glove_present
+        hsv, edges, edges_dilated, fg_diff, person_exclusion, sw, sh, target_locked_, extra_glove_present, wz
     );
 
     const double min_lock_score = (work_mode == "strict") ? 1.72 : 1.20;

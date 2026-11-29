@@ -15,18 +15,25 @@ json safe_prop_json(double v) {
 
 }  // namespace
 
-namespace vision_internal {
-
-void measure_workzone_exposure(
+void LiveCameraEngine::measure_workzone_exposure(
     const cv::Mat& bgr,
     double& mean_lum,
     double& over_frac,
-    double& p95_lum
+    double& p95_lum,
+    const Box& workzone_roi
 ) {
     mean_lum = 0.0;
     over_frac = 0.0;
     p95_lum = 0.0;
     if (bgr.empty()) return;
+
+    const Box wz = valid_box(workzone_roi) ? workzone_roi : Box{0.04, 0.04, 0.96, 0.96};
+    const double wz_w = wz[2] - wz[0];
+    const double wz_h = wz[3] - wz[1];
+    const double cx1 = wz[0] + 0.15 * wz_w;
+    const double cy1 = wz[1] + 0.15 * wz_h;
+    const double cx2 = wz[2] - 0.15 * wz_w;
+    const double cy2 = wz[3] - 0.15 * wz_h;
 
     auto eval_region = [&](double rx1, double ry1, double rx2, double ry2,
                            double& out_mean, double& out_over, double& out_p95) {
@@ -68,12 +75,25 @@ void measure_workzone_exposure(
 
     double wz_mean = 0.0, wz_over = 0.0, wz_p95 = 0.0;
     double center_mean = 0.0, center_over = 0.0, center_p95 = 0.0;
-    eval_region(0.15, 0.20, 0.85, 0.90, wz_mean, wz_over, wz_p95);
-    eval_region(0.25, 0.30, 0.75, 0.80, center_mean, center_over, center_p95);
+    eval_region(wz[0], wz[1], wz[2], wz[3], wz_mean, wz_over, wz_p95);
+    eval_region(cx1, cy1, cx2, cy2, center_mean, center_over, center_p95);
     (void)center_mean;
     mean_lum = wz_mean;
     over_frac = std::max(wz_over, center_over);
     p95_lum = std::max(wz_p95, center_p95);
+}
+
+namespace vision_internal {
+
+void measure_workzone_exposure(
+    const cv::Mat& bgr,
+    double& mean_lum,
+    double& over_frac,
+    double& p95_lum
+) {
+    LiveCameraEngine::measure_workzone_exposure(
+        bgr, mean_lum, over_frac, p95_lum, Box{0.04, 0.04, 0.96, 0.96}
+    );
 }
 
 }  // namespace vision_internal
@@ -86,6 +106,11 @@ json camera_optics_to_json(const CameraOpticsConfig& cfg) {
         {"focus", cfg.focus < 0 ? -1 : std::clamp(cfg.focus, 0, 255)},
         {"wb_temperature", cfg.wb_temperature < 0 ? -1 : std::clamp(cfg.wb_temperature, 2000, 10000)},
         {"backlight_comp", cfg.backlight_comp != 0 ? 1 : 0},
+        {"sharpness_pct", cfg.sharpness_pct < 0 ? -1 : std::clamp(cfg.sharpness_pct, 0, 100)},
+        {"powerline_hz", (cfg.powerline_hz == 0 || cfg.powerline_hz == 50 || cfg.powerline_hz == 60)
+                             ? cfg.powerline_hz
+                             : -1},
+        {"denoise_mode", vision::denoise_mode_to_string(vision::parse_denoise_mode(cfg.denoise_mode))},
         {"calibrated", cfg.calibrated}
     };
 }
@@ -127,6 +152,24 @@ CameraOpticsConfig camera_optics_from_json(const json& j, const CameraOpticsConf
         }
     } else if (j.contains("backlight_comp") && j["backlight_comp"].is_boolean()) {
         out.backlight_comp = j["backlight_comp"].get<bool>() ? 1 : 0;
+    }
+    if (j.contains("sharpness_pct") && j["sharpness_pct"].is_number() && !j["sharpness_pct"].is_boolean()) {
+        const double v = j["sharpness_pct"].get<double>();
+        if (std::isfinite(v)) {
+            const int iv = static_cast<int>(std::lround(v));
+            out.sharpness_pct = (iv < 0) ? -1 : std::clamp(iv, 0, 100);
+        }
+    }
+    if (j.contains("powerline_hz") && j["powerline_hz"].is_number() && !j["powerline_hz"].is_boolean()) {
+        const double v = j["powerline_hz"].get<double>();
+        if (std::isfinite(v)) {
+            const int iv = static_cast<int>(std::lround(v));
+            out.powerline_hz = (iv == 0 || iv == 50 || iv == 60) ? iv : -1;
+        }
+    }
+    if (j.contains("denoise_mode") && j["denoise_mode"].is_string()) {
+        out.denoise_mode = vision::denoise_mode_to_string(
+            vision::parse_denoise_mode(j["denoise_mode"].get<std::string>()));
     }
     if (j.contains("calibrated") && j["calibrated"].is_boolean()) {
         out.calibrated = j["calibrated"].get<bool>();
@@ -183,6 +226,11 @@ json LiveCameraEngine::set_camera_optics(const CameraOpticsConfig& cfg, bool mar
     sanitized.focus = (cfg.focus < 0) ? -1 : std::clamp(cfg.focus, 0, 255);
     sanitized.wb_temperature = (cfg.wb_temperature < 0) ? -1 : std::clamp(cfg.wb_temperature, 2000, 10000);
     sanitized.backlight_comp = (cfg.backlight_comp != 0) ? 1 : 0;
+    sanitized.sharpness_pct = (cfg.sharpness_pct < 0) ? -1 : std::clamp(cfg.sharpness_pct, 0, 100);
+    sanitized.powerline_hz = (cfg.powerline_hz == 0 || cfg.powerline_hz == 50 || cfg.powerline_hz == 60)
+                                 ? cfg.powerline_hz
+                                 : -1;
+    sanitized.denoise_mode = vision::denoise_mode_to_string(vision::parse_denoise_mode(cfg.denoise_mode));
     sanitized.calibrated = mark_calibrated || cfg.calibrated;
 
     std::lock_guard<std::mutex> lk(mutex_);
@@ -319,6 +367,21 @@ json LiveCameraEngine::apply_camera_optics(
     hw["focus"]["set_ok"] = focus_ok;
     hw["wb_temperature"]["set_ok"] = wb_ok;
     hw["backlight"]["set_ok"] = bl_ok;
+    return hw;
+}
+
+json LiveCameraEngine::apply_hw_optics_with_universal(
+    cv::VideoCapture& cap,
+    const std::string& resolved_device_path,
+    CameraOpticsConfig& optics,
+    bool allow_converge_readback,
+    const std::string& status_label
+) {
+    json hw = apply_camera_optics(cap, optics, allow_converge_readback, status_label);
+    const vision::UniversalOpticsCaps univ = vision::apply_dshow_proc_amp_universal(
+        resolved_device_path, optics.sharpness_pct, optics.powerline_hz, optics.backlight_comp
+    );
+    hw["universal_caps"] = univ.to_json();
     return hw;
 }
 

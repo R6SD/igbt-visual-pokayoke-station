@@ -2,6 +2,7 @@
 
 #include <igbt/common.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -34,11 +35,13 @@ struct FSMConfig {
     int initial_complete_ms{800};
     int stable_state_ms{500};
     int min_stable_frames{5};
-    int c_absent_duration_ms{1200};
+    int c_absent_duration_ms{400};
     int max_frame_gap_ms{200};
     int max_capture_age_ms{500};
     int hand_leave_stable_ms{250};
     int ood_alarm_frames{5};
+    int unknown_alarm_frames{1};
+    int initial_non_complete_frames{1};
     double cycle_timeout_s{60.0};
     double action_timeout_s{40.0};
     std::size_t max_log_records{1000};
@@ -112,6 +115,9 @@ public:
     int c_timer_ms() const;
     int ood_streak() const { return ood_streak_; }
     void set_ood_alarm_frames(int n) { config_.ood_alarm_frames = std::max(1, n); }
+    void set_c_absent_duration_ms(int ms) { config_.c_absent_duration_ms = std::clamp(ms, 0, 5000); }
+    void set_stable_state_ms(int ms) { config_.stable_state_ms = std::clamp(ms, 0, 10000); }
+    void set_min_stable_frames(int n) { config_.min_stable_frames = std::clamp(n, 1, 100); }
     const FSMConfig& config() const { return config_; }
 
     const std::deque<json>& transition_records() const { return transition_records_; }
@@ -185,6 +191,8 @@ private:
     std::optional<double> c_absent_start_;
     std::optional<double> c_absent_last_;
     int ood_streak_{0};
+    int unknown_streak_{0};
+    int initial_bad_streak_{0};
     FSMState resume_state_{FSMState::VERIFY_INITIAL};
 };
 
